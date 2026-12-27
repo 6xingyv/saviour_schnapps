@@ -1,0 +1,11 @@
+/build/
+/docs/
+/tools/
+*.asi
+*.dll
+*.obj
+*.exe
+*.pdb
+*.log
+*.user
+.vs/
