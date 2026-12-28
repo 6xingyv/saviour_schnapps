@@ -24,7 +24,7 @@ A native save and load overhaul for GTA VI Story Mode, inspired by Kingdom Come:
 Requires **VODKA** on Windows x64 and **GTA VI 1.0.2.1**. Story Mode only; no additional runtime mods required.
 
 1. Back up your saves and close the game.
-2. Extract the ASI and INI from the [release ZIP](https://github.com/6xingyv/saviour_schnapps/releases/tag/v0.1.0) into VODKA's `mods` folder.
+2. Extract the ASI and INI from the [release ZIP](https://github.com/6xingyv/saviour_schnapps/releases/latest) into VODKA's `mods` folder.
 3. Remove `Save83.asi` if upgrading from an old version.
 
 For multiple profiles, set `SCID` in the INI. `Events`, `Restore` and `Replay` can be disabled individually. `Language=auto|en|zh` selects the UI language.
