@@ -397,6 +397,15 @@ struct Image {
         return ts;
     }
 
+    // Native 296-byte Save Game Header stores chapter/artwork flags at +0x18 (0x28d16e4 -> slotInfo +0x134 -> 0x2896f20).
+    unsigned headerMetaFlags() const {
+        if (header.size() < 0x1c)
+            return 0;
+        unsigned v = 0;
+        memcpy(&v, header.data() + 0x18, sizeof v);
+        return v;
+    }
+
     // Native 296-byte Save Game Header stores the engine-written UTF-16LE title at +0x24..+0x123.
     string headerTitleUtf8() const {
         if (header.size() < 0x26)
