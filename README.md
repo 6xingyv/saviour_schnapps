@@ -1,10 +1,8 @@
-# Saviour Schnapps
-
 ![Saviour Schnapps](media/cover.png)
 
 A native save and load overhaul for GTA VI Story Mode, inspired by Kingdom Come: Deliverance II.
 
-**[Download v0.1.0](https://github.com/6xingyv/saviour_schnapps/releases/tag/v0.1.0)** · [Releases](https://github.com/6xingyv/saviour_schnapps/releases)
+[Releases](https://github.com/6xingyv/saviour_schnapps/releases)
 
 ## Features
 
