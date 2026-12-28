@@ -167,6 +167,7 @@ unsigned char (*slotDamagedFn)(unsigned);
 unsigned char (*slotEmptyFn)(unsigned);
 int (*loadConfirmPollFn)();
 int (*saveConfirmPollFn)();
+int (*checkQuotaFn)(unsigned char, int);
 
 struct ListCtx {
     void *user;
@@ -214,7 +215,7 @@ int onInfo(void *p, const char *n, void *user, Callback cb) {
     string physical;
     {
         lock_guard l(guard);
-        if (activeIoSlot >= 0 && nativeRow(n) == 0)
+        if (activeIoSlot >= 0 && !writing && nativeRow(n) == 0)
             physical = activeIoLegacyJ83 ? legacyNameOf(activeIoSlot, activeIoBank) : nameOf(activeIoSlot, activeIoBank);
     }
     if (physical.empty())
@@ -236,7 +237,7 @@ int onOpen(void *p, const char *n, void **out) {
     {
         lock_guard l(guard);
         const int r = nativeRow(n);
-        if (activeIoSlot >= 0 && r == 0) {
+        if (activeIoSlot >= 0 && !writing && r == 0) {
             int i = activeIoSlot;
             physical = activeIoLegacyJ83 ? legacyNameOf(i, activeIoBank) : nameOf(i, activeIoBank);
             auto e = db->book.slots[i];
@@ -362,17 +363,21 @@ int onLoadConfirmPoll() {
 }
 
 // Authoritative Save/Overwrite/Delete confirmation poll (0x28bc720):
-//   1 = dialog open, 4 = confirmed delete, 5/6 = confirmed save, 0/7 = cancelled/aborted.
+//   1 = waiting, 4 = confirmed delete, 5 = pre-save check succeeded (starts 0x28bc000 write),
+//   0 = cancelled, 6 = pre-save check failed, 7 = aborted.
 int onSaveConfirmPoll() {
     const int res = saveConfirmPollFn();
     if (ready && res != 1) {
         lock_guard l(guard);
         if (activeIoConfirmPending) {
             activeIoConfirmPending = false;
-            if (res == 4 || res == 5 || res == 6) {
+            if (res == 4 || res == 5) {
                 activeIoConfirmedAt = now();
                 log(format("save-confirm accepted res={} slot={} bank={}", res, activeIoSlot, activeIoBank));
             } else {
+                const unsigned errCode = get<unsigned>(base, 0x692cf10);
+                const int quotaRem = get<int>(base, 0x78b4acc);
+                const unsigned listCnt = get<unsigned>(base, 0x9df77d0);
                 if (writing && writing->kind == Manual && !writing->opened && !writing->expected && !busy())
                     writing.reset();
                 if (deleting < 0 && !loading.opened && !loading.operation) {
@@ -381,11 +386,46 @@ int onSaveConfirmPoll() {
                     deleteTarget = -1;
                     clearActiveIoIfIdle();
                 }
-                log(format("save-confirm cancelled res={}", res));
+                if (res == 6) {
+                    noticeLocalized("救世干酒 · 手动保存预检失败，请检查磁盘空间后重试",
+                                    "Saviour Schnapps - Manual save pre-check failed; please retry.");
+                }
+                log(format("save-confirm ended res={} err={} quotaRem={} listCnt={}", res, errCode, quotaRem, listCnt));
             }
         }
     }
     return res;
+}
+
+// Manual-save State 8/9 storage quota check (0x2895010):
+// Xbox XGameSave enforces a small fixed title quota designed for 16 vanilla slots; with 83 Saviour Schnapps slots
+// on PC storage, bypass the simulated Xbox cap when writing to our managed slots after verifying >= 64 MB real free
+// space on the actual Windows drive.
+int onCheckQuota(unsigned char startReq, int neededBytes) {
+    if (ready && db) {
+        bool ownSave = false;
+        fs::path rootPath;
+        {
+            lock_guard l(guard);
+            if (activeIoSlot >= 0 && writing && writing->kind == Manual) {
+                ownSave = true;
+                rootPath = db->root;
+            }
+        }
+        if (ownSave) {
+            ULARGE_INTEGER avail{};
+            const bool hasSpace =
+                GetDiskFreeSpaceExW(rootPath.c_str(), &avail, nullptr, nullptr) &&
+                avail.QuadPart >= (64ULL << 20);
+            if (hasSpace) {
+                if (startReq)
+                    return 1; // State 8 -> advance to State 9
+                *reinterpret_cast<int *>(base + 0x78b4acc) = 64 * 1024 * 1024;
+                return 0; // State 9 -> quota satisfied -> State 0x28940cf -> SaveConfirmPoll returns 5!
+            }
+        }
+    }
+    return checkQuotaFn(startReq, neededBytes);
 }
 
 bool normal(Ctx *c, int n) { return ready && c && (!n || (c->count == n && c->args)); }
@@ -1537,6 +1577,7 @@ void install() {
     add(0x2894fe0, onSlotEmpty, slotEmptyFn);
     add(0x28bc620, onLoadConfirmPoll, loadConfirmPollFn);
     add(0x28bc720, onSaveConfirmPoll, saveConfirmPollFn);
+    add(0x2895010, onCheckQuota, checkQuotaFn);
     add(0x28bbf50, onDeleteLoadReq, delLoadReqFn);
     add(0x28bbf10, onDeleteSaveReq, delSaveReqFn);
     add(0x28d3a10, onDeleteTask, delTaskFn);
