@@ -2,7 +2,7 @@
 
 // Live DX12 backbuffer screenshot capture + WIC JPEG persistence + native RAGE TxdStore/UIImage rendering.
 // Supports both regular 83-slot thumbnails (slot 0..82) and mid-mission checkpoint thumbnails (slot 128..191).
-// Included inside namespace ss from plugin.cpp (after global <d3d12.h>, <dxgi1_4.h>, <wincodec.h>, <wrl/client.h>).
+// Included inside namespace ss from plugin.cpp (after global <d3d12.h>, <dxgi1_6.h>, <wincodec.h>, <wrl/client.h>).
 namespace thumbs {
 
 constexpr uint32_t kThumbW = 512;
@@ -571,11 +571,15 @@ inline void onTexRelease(U key) {
 // ---- DX12 Backbuffer Capture Hook (non-blocking 1-frame deferred readback) ----
 using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain1 *, UINT, UINT, const DXGI_PRESENT_PARAMETERS *);
+using SetColorSpace1Fn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain3 *, DXGI_COLOR_SPACE_TYPE);
 using ExecCmdListsFn = void(STDMETHODCALLTYPE *)(ID3D12CommandQueue *, UINT, ID3D12CommandList *const *);
 
 inline PresentFn origPresent = nullptr;
 inline Present1Fn origPresent1 = nullptr;
+inline SetColorSpace1Fn origSetColorSpace1 = nullptr;
 inline ExecCmdListsFn origExecCmdLists = nullptr;
+
+inline atomic<int> trackedColorSpace{-1}; // DXGI_COLOR_SPACE_TYPE observed via SetColorSpace1 (-1 = unknown)
 
 inline mutex dxLock;
 inline ID3D12CommandQueue *lastDirectQueue = nullptr;
@@ -590,6 +594,7 @@ struct CaptureGpu {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     uint32_t srcW = 0, srcH = 0;
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    bool isHdr10Pq = false;
     U fenceVal = 0;
     U pendingToken = 0;
     bool pending = false;
@@ -687,15 +692,75 @@ inline float halfToFloat(uint16_t h) {
     return bit_cast<float>(bits);
 }
 
-inline uint8_t linearHdrToSrgbByte(float v) {
-    if (!isfinite(v) || v <= 0.0f)
-        return 0;
-    float mapped = v / (1.0f + v);
-    float srgb = powf(clamp(mapped, 0.0f, 1.0f), 1.0f / 2.2f);
-    return uint8_t(clamp(int(srgb * 255.0f + 0.5f), 0, 255));
+// Precomputed 1024-entry SMPTE ST.2084 (PQ) EOTF table normalized to ITU-R BT.2408 203-nit SDR graphics white.
+inline const float *pqEotfLut() {
+    static float lut[1024]{};
+    static once_flag once;
+    call_once(once, [] {
+        constexpr double m1 = 2610.0 / 16384.0;
+        constexpr double m2 = 2523.0 / 32.0;
+        constexpr double c1 = 3424.0 / 4096.0;
+        constexpr double c2 = 2413.0 / 128.0;
+        constexpr double c3 = 2392.0 / 128.0;
+        constexpr double paperWhiteNits = 203.0;
+        for (int i = 0; i < 1024; ++i) {
+            double v = double(i) / 1023.0;
+            double p = pow(v, 1.0 / m2);
+            double num = max(p - c1, 0.0);
+            double den = max(c2 - c3 * p, 1e-12);
+            double nits = pow(num / den, 1.0 / m1) * 10000.0;
+            lut[i] = float(nits / paperWhiteNits);
+        }
+    });
+    return lut;
 }
 
-inline void samplePixelRgb(const uint8_t *row, uint32_t x, DXGI_FORMAT fmt, uint32_t &r, uint32_t &g, uint32_t &b) {
+inline uint8_t linearToSrgbByte(float lin) {
+    if (!isfinite(lin) || lin <= 0.0f)
+        return 0;
+    float c = clamp(lin, 0.0f, 1.0f);
+    float s = (c <= 0.0031308f) ? (12.92f * c) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
+    return uint8_t(clamp(int(s * 255.0f + 0.5f), 0, 255));
+}
+
+// Display-referred HDR -> SDR mapper on BT.2408-normalized linear BT.709 RGB:
+// preserves shadows/midtones 1:1 (avoids double-tonemapping an already filmic game backbuffer),
+// clips out-of-gamut BT.2020/scRGB channels toward luminance, and smoothly rolls off HDR highlights > 0.75.
+inline void toneMapHdrDisplayToSrgb(float r, float g, float b, uint8_t &outR, uint8_t &outG, uint8_t &outB) {
+    const float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    if (!isfinite(y) || y <= 0.0f) {
+        outR = outG = outB = 0;
+        return;
+    }
+    const float minC = min(r, min(g, b));
+    if (minC < 0.0f) {
+        const float t = y / (y - minC);
+        r = y + t * (r - y);
+        g = y + t * (g - y);
+        b = y + t * (b - y);
+    }
+    const float m = max(r, max(g, b));
+    if (m > 0.75f) {
+        constexpr float k = 0.75f;
+        const float d = m - k;
+        const float mapped = k + (1.0f - k) * (d / (d + (1.0f - k)));
+        const float scale = mapped / m;
+        r *= scale;
+        g *= scale;
+        b *= scale;
+        if (m > 1.0f) {
+            const float desat = clamp((m - 1.0f) / (m + 2.0f), 0.0f, 0.35f);
+            r += (mapped - r) * desat;
+            g += (mapped - g) * desat;
+            b += (mapped - b) * desat;
+        }
+    }
+    outR = linearToSrgbByte(r);
+    outG = linearToSrgbByte(g);
+    outB = linearToSrgbByte(b);
+}
+
+inline void sampleSdrPixelRgb(const uint8_t *row, uint32_t x, DXGI_FORMAT fmt, uint32_t &r, uint32_t &g, uint32_t &b) {
     if (fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
         const uint8_t *p = row + size_t(x) * 4;
         r += p[0];
@@ -712,12 +777,29 @@ inline void samplePixelRgb(const uint8_t *row, uint32_t x, DXGI_FORMAT fmt, uint
         r += ((v & 0x3FFu) >> 2);
         g += (((v >> 10) & 0x3FFu) >> 2);
         b += (((v >> 20) & 0x3FFu) >> 2);
+    }
+}
+
+inline void sampleHdrLinearRgb(const uint8_t *row, uint32_t x, DXGI_FORMAT fmt, const float *pq, float &r, float &g,
+                               float &b) {
+    if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        uint32_t v = 0;
+        memcpy(&v, row + size_t(x) * 4, 4);
+        const float r2020 = pq[v & 0x3FFu];
+        const float g2020 = pq[(v >> 10) & 0x3FFu];
+        const float b2020 = pq[(v >> 20) & 0x3FFu];
+        // ITU-R BT.2087 linear BT.2020 -> BT.709 (sRGB) gamut matrix; negative components clipped after 2x2 average.
+        r += 1.6604910f * r2020 - 0.5876411f * g2020 - 0.0728499f * b2020;
+        g += -0.1245505f * r2020 + 1.1328999f * g2020 - 0.0083494f * b2020;
+        b += -0.0181508f * r2020 - 0.1005789f * g2020 + 1.1187297f * b2020;
     } else if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        // Windows scRGB: 1.0 = 80 nits; normalize to BT.2408 203-nit graphics white.
+        constexpr float kScRgbScale = 80.0f / 203.0f;
         uint16_t h4[4]{};
         memcpy(h4, row + size_t(x) * 8, 8);
-        r += linearHdrToSrgbByte(halfToFloat(h4[0]));
-        g += linearHdrToSrgbByte(halfToFloat(h4[1]));
-        b += linearHdrToSrgbByte(halfToFloat(h4[2]));
+        r += halfToFloat(h4[0]) * kScRgbScale;
+        g += halfToFloat(h4[1]) * kScRgbScale;
+        b += halfToFloat(h4[2]) * kScRgbScale;
     }
 }
 
@@ -727,28 +809,114 @@ inline bool isSupportedFormat(DXGI_FORMAT fmt) {
            fmt == DXGI_FORMAT_R10G10B10A2_UNORM || fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
 
+inline bool queryOutputHdr10(IDXGIOutput *out) {
+    if (!out)
+        return false;
+    bool hdr = false;
+    IDXGIOutput6 *out6 = nullptr;
+    if (SUCCEEDED(out->QueryInterface(IID_PPV_ARGS(&out6))) && out6) {
+        DXGI_OUTPUT_DESC1 od{};
+        if (SUCCEEDED(out6->GetDesc1(&od)) && od.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            hdr = true;
+        out6->Release();
+    }
+    return hdr;
+}
+
+inline bool detectSwapChainHdr10(IDXGISwapChain *sc, DXGI_FORMAT fmt) {
+    if (fmt != DXGI_FORMAT_R10G10B10A2_UNORM)
+        return false;
+    const int cs = trackedColorSpace.load(memory_order_acquire);
+    if (cs == int(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) ||
+        cs == int(DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020))
+        return true;
+    if (cs == int(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) ||
+        cs == int(DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709))
+        return false;
+    // Fallback if SetColorSpace1 ran before our DX12 hook attached: inspect containing monitor HDR state.
+    if (!sc)
+        return false;
+    IDXGIOutput *out = nullptr;
+    if (SUCCEEDED(sc->GetContainingOutput(&out)) && out) {
+        bool hdr = queryOutputHdr10(out);
+        out->Release();
+        return hdr;
+    }
+    // Flip-model borderless windows may reject GetContainingOutput; match HMONITOR across DXGI outputs.
+    HWND hwnd = nullptr;
+    IDXGISwapChain1 *sc1 = nullptr;
+    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+        sc1->GetHwnd(&hwnd);
+        sc1->Release();
+    }
+    HMONITOR hMon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    IDXGIFactory1 *factory = nullptr;
+    if (!hMon || FAILED(sc->GetParent(IID_PPV_ARGS(&factory))) || !factory)
+        return false;
+    bool outputHdr = false;
+    for (UINT ai = 0; !outputHdr; ++ai) {
+        IDXGIAdapter1 *ad = nullptr;
+        if (factory->EnumAdapters1(ai, &ad) == DXGI_ERROR_NOT_FOUND || !ad)
+            break;
+        for (UINT oi = 0;; ++oi) {
+            IDXGIOutput *o = nullptr;
+            if (ad->EnumOutputs(oi, &o) == DXGI_ERROR_NOT_FOUND || !o)
+                break;
+            DXGI_OUTPUT_DESC desc{};
+            bool match = SUCCEEDED(o->GetDesc(&desc)) && desc.Monitor == hMon;
+            if (match)
+                outputHdr = queryOutputHdr10(o);
+            o->Release();
+            if (match)
+                break;
+        }
+        ad->Release();
+    }
+    factory->Release();
+    return outputHdr;
+}
+
 inline void downsampleToRgba512(const uint8_t *src, uint32_t srcW, uint32_t srcH, uint32_t pitch, DXGI_FORMAT fmt,
-                                vector<uint8_t> &dst) {
+                                bool isHdr10Pq, vector<uint8_t> &dst) {
     dst.resize(kThumbBytes);
-    // 2x2 stratified supersampling per output pixel: crisp anti-aliased downsample in <0.5ms.
+    const bool useHdrLinear = (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+                              (fmt == DXGI_FORMAT_R10G10B10A2_UNORM && isHdr10Pq);
+    const float *pq = useHdrLinear ? pqEotfLut() : nullptr;
+
+    // 2x2 stratified supersampling per output pixel: linear-light averaging + highlight shoulder for HDR, integer for SDR.
     for (uint32_t y = 0; y < kThumbH; ++y) {
         uint32_t y0 = (y * 2 * srcH) / (kThumbH * 2);
         uint32_t y1 = min(srcH - 1, ((y * 2 + 1) * srcH) / (kThumbH * 2));
         const uint8_t *row0 = src + size_t(y0) * pitch;
         const uint8_t *row1 = src + size_t(y1) * pitch;
         uint8_t *outRow = dst.data() + size_t(y) * kThumbW * 4;
-        for (uint32_t x = 0; x < kThumbW; ++x) {
-            uint32_t x0 = (x * 2 * srcW) / (kThumbW * 2);
-            uint32_t x1 = min(srcW - 1, ((x * 2 + 1) * srcW) / (kThumbW * 2));
-            uint32_t r = 0, g = 0, b = 0;
-            samplePixelRgb(row0, x0, fmt, r, g, b);
-            samplePixelRgb(row0, x1, fmt, r, g, b);
-            samplePixelRgb(row1, x0, fmt, r, g, b);
-            samplePixelRgb(row1, x1, fmt, r, g, b);
-            outRow[x * 4 + 0] = uint8_t(r >> 2);
-            outRow[x * 4 + 1] = uint8_t(g >> 2);
-            outRow[x * 4 + 2] = uint8_t(b >> 2);
-            outRow[x * 4 + 3] = 255;
+        if (useHdrLinear) {
+            for (uint32_t x = 0; x < kThumbW; ++x) {
+                uint32_t x0 = (x * 2 * srcW) / (kThumbW * 2);
+                uint32_t x1 = min(srcW - 1, ((x * 2 + 1) * srcW) / (kThumbW * 2));
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                sampleHdrLinearRgb(row0, x0, fmt, pq, r, g, b);
+                sampleHdrLinearRgb(row0, x1, fmt, pq, r, g, b);
+                sampleHdrLinearRgb(row1, x0, fmt, pq, r, g, b);
+                sampleHdrLinearRgb(row1, x1, fmt, pq, r, g, b);
+                toneMapHdrDisplayToSrgb(r * 0.25f, g * 0.25f, b * 0.25f, outRow[x * 4 + 0], outRow[x * 4 + 1],
+                                        outRow[x * 4 + 2]);
+                outRow[x * 4 + 3] = 255;
+            }
+        } else {
+            for (uint32_t x = 0; x < kThumbW; ++x) {
+                uint32_t x0 = (x * 2 * srcW) / (kThumbW * 2);
+                uint32_t x1 = min(srcW - 1, ((x * 2 + 1) * srcW) / (kThumbW * 2));
+                uint32_t r = 0, g = 0, b = 0;
+                sampleSdrPixelRgb(row0, x0, fmt, r, g, b);
+                sampleSdrPixelRgb(row0, x1, fmt, r, g, b);
+                sampleSdrPixelRgb(row1, x0, fmt, r, g, b);
+                sampleSdrPixelRgb(row1, x1, fmt, r, g, b);
+                outRow[x * 4 + 0] = uint8_t(r >> 2);
+                outRow[x * 4 + 1] = uint8_t(g >> 2);
+                outRow[x * 4 + 2] = uint8_t(b >> 2);
+                outRow[x * 4 + 3] = 255;
+            }
         }
     }
 }
@@ -786,13 +954,15 @@ inline void handlePresentCapture(IDXGISwapChain *sc) {
                 f.capturedAt = t;
                 f.token = capGpu.pendingToken;
                 downsampleToRgba512(static_cast<const uint8_t *>(mapped), capGpu.srcW, capGpu.srcH,
-                                    capGpu.footprint.Footprint.RowPitch, capGpu.fmt, f.rgba);
+                                    capGpu.footprint.Footprint.RowPitch, capGpu.fmt, capGpu.isHdr10Pq, f.rgba);
                 D3D12_RANGE emptyWr{0, 0};
                 capGpu.readback->Unmap(0, &emptyWr);
-                static atomic<bool> loggedFirstCap{false};
-                if (!loggedFirstCap.exchange(true, memory_order_relaxed))
-                    log(format("dx12 first frame captured {}x{} fmt={} -> {}x{}", capGpu.srcW, capGpu.srcH,
-                               int(capGpu.fmt), kThumbW, kThumbH));
+                static atomic<int> lastLoggedMode{-1};
+                const int csNow = trackedColorSpace.load(memory_order_relaxed);
+                const int modeKey = (int(capGpu.fmt) << 8) | ((csNow & 0x3F) << 1) | (capGpu.isHdr10Pq ? 1 : 0);
+                if (lastLoggedMode.exchange(modeKey, memory_order_relaxed) != modeKey)
+                    log(format("dx12 capture mode {}x{} fmt={} cs={} hdr10={} -> {}x{}", capGpu.srcW, capGpu.srcH,
+                               int(capGpu.fmt), csNow, capGpu.isHdr10Pq ? 1 : 0, kThumbW, kThumbH));
                 lock_guard sl(stateLock);
                 if (f.token)
                     tokenFrame = f;
@@ -858,6 +1028,7 @@ inline void handlePresentCapture(IDXGISwapChain *sc) {
                         origExecCmdLists(lastDirectQueue, 1, lists);
                         ++capGpu.fenceVal;
                         if (SUCCEEDED(lastDirectQueue->Signal(capGpu.fence, capGpu.fenceVal))) {
+                            capGpu.isHdr10Pq = detectSwapChainHdr10(sc, desc.Format);
                             capGpu.pending = true;
                             capGpu.pendingToken = useToken;
                             readbackPending.store(true, memory_order_release);
@@ -892,6 +1063,16 @@ inline HRESULT STDMETHODCALLTYPE onPresent1(IDXGISwapChain1 *sc, UINT syncInterv
         inPresentHook = false;
     }
     return origPresent1(sc, syncInterval, flags, params);
+}
+
+inline HRESULT STDMETHODCALLTYPE onSetColorSpace1(IDXGISwapChain3 *sc, DXGI_COLOR_SPACE_TYPE cs) {
+    HRESULT hr = origSetColorSpace1(sc, cs);
+    if (SUCCEEDED(hr)) {
+        int prev = trackedColorSpace.exchange(int(cs), memory_order_acq_rel);
+        if (prev != int(cs))
+            log(format("dx12 swapchain colorSpace={}", int(cs)));
+    }
+    return hr;
 }
 
 inline void STDMETHODCALLTYPE onExecCmdLists(ID3D12CommandQueue *q, UINT num, ID3D12CommandList *const *lists) {
@@ -955,6 +1136,12 @@ inline void ensureDx12Hooked() {
                 void *pExec = qVt[10];
                 void *pPres = scVt[8];
                 void *pPres1 = scVt[22];
+                void *pSetCs1 = nullptr;
+                ComPtr<IDXGISwapChain3> sc3;
+                if (SUCCEEDED(sc1.As(&sc3)) && sc3) {
+                    void **sc3Vt = *reinterpret_cast<void ***>(sc3.Get());
+                    pSetCs1 = sc3Vt[38]; // IDXGISwapChain3::SetColorSpace1
+                }
 
                 MH_STATUS s1 = MH_CreateHook(pExec, reinterpret_cast<void *>(&onExecCmdLists),
                                              reinterpret_cast<void **>(&origExecCmdLists));
@@ -962,12 +1149,17 @@ inline void ensureDx12Hooked() {
                                              reinterpret_cast<void **>(&origPresent));
                 MH_STATUS s3 = MH_CreateHook(pPres1, reinterpret_cast<void *>(&onPresent1),
                                              reinterpret_cast<void **>(&origPresent1));
+                MH_STATUS s4 = pSetCs1 ? MH_CreateHook(pSetCs1, reinterpret_cast<void *>(&onSetColorSpace1),
+                                                       reinterpret_cast<void **>(&origSetColorSpace1))
+                                       : MH_ERROR_NOT_CREATED;
                 if ((s1 == MH_OK || s1 == MH_ERROR_ALREADY_CREATED) &&
                     (s2 == MH_OK || s2 == MH_ERROR_ALREADY_CREATED)) {
                     MH_EnableHook(pExec);
                     MH_EnableHook(pPres);
                     if (s3 == MH_OK || s3 == MH_ERROR_ALREADY_CREATED)
                         MH_EnableHook(pPres1);
+                    if (s4 == MH_OK || s4 == MH_ERROR_ALREADY_CREATED)
+                        MH_EnableHook(pSetCs1);
                     ok = true;
                 }
             }

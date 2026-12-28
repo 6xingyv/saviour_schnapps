@@ -7,7 +7,7 @@
 #include <psapi.h>
 #include <intrin.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <map>
