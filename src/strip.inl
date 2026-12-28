@@ -397,10 +397,10 @@ void commitUiNodeRaw(void *node) {
 }
 
 void writeRowFieldsRaw(void *row, U textureId, unsigned descHash, unsigned actionHash, unsigned char occupied,
-                       unsigned char canDelete, unsigned char canAction) {
+                       unsigned char canDelete, unsigned char canAction, unsigned texDict = 0) {
     __try {
         auto *p = static_cast<unsigned char *>(row);
-        *reinterpret_cast<unsigned *>(p + 0x50) = 0;
+        *reinterpret_cast<unsigned *>(p + 0x50) = texDict;
         *reinterpret_cast<U *>(p + 0x58) = textureId;
         *reinterpret_cast<unsigned *>(p + 0x60) = descHash;
         *reinterpret_cast<unsigned *>(p + 0x64) = actionHash;
@@ -410,6 +410,35 @@ void writeRowFieldsRaw(void *row, U textureId, unsigned descHash, unsigned actio
         p[0x6b] = canDelete;
         p[0x6c] = canAction;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Resolves native mission/chapter artwork ({row+0x50, row+0x58}) from the 296-byte Save Game Header +0x18 flags,
+// matching vanilla onRowFill (0x239818f -> 0x2896f20 -> 0x2897160 -> [base+0x7bdbff0] -> 0x1787c50).
+bool lookupNativeArtworkRaw(unsigned metaFlags, unsigned &outDict, U &outTex) {
+    outDict = 0;
+    outTex = 0;
+    const unsigned artKey = (metaFlags >> 8) & 0x3FFu;
+    if (!base || !artKey)
+        return false;
+    __try {
+        auto *tbl = *reinterpret_cast<unsigned char *const *>(base + 0x7bdbff0);
+        if (!tbl)
+            return false;
+        const unsigned short count = *reinterpret_cast<const unsigned short *>(tbl + 0x28);
+        void *const data = *reinterpret_cast<void *const *>(tbl + 0x20);
+        if (!count || !data)
+            return false;
+        auto *meta = entry<unsigned char *(*)(void *, unsigned short, unsigned)>(0x1787c50)(data, count, artKey);
+        if (!meta)
+            return false;
+        outDict = *reinterpret_cast<const unsigned *>(meta + 0x0c);
+        outTex = *reinterpret_cast<const U *>(meta + 0x18);
+        return outTex != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outDict = 0;
+        outTex = 0;
+        return false;
     }
 }
 
@@ -442,24 +471,31 @@ void writeEmptyBannerFieldsRaw(void *hi, unsigned descHash) {
 
 struct HeaderTitleCacheEntry {
     U seq = 0;
+    unsigned metaFlags = 0;
     string title;
 };
 HeaderTitleCacheEntry headerTitleCache[83]{};
 
-string cachedHeaderTitle(int id, const Entry &e) {
+const HeaderTitleCacheEntry &cachedHeaderMeta(int id, const Entry &e) {
+    static const HeaderTitleCacheEntry empty{};
     if (id < 0 || id >= 83 || !e.seq || !db)
-        return {};
+        return empty;
     auto &c = headerTitleCache[id];
     if (c.seq == e.seq)
-        return c.title;
+        return c;
     c.seq = e.seq;
+    c.metaFlags = 0;
     c.title.clear();
     try {
-        c.title = Image::read(db->root, containerOf(id, e), e.version).headerTitleUtf8();
+        auto img = Image::read(db->root, containerOf(id, e), e.version);
+        c.title = img.headerTitleUtf8();
+        c.metaFlags = img.headerMetaFlags();
     } catch (const exception &) {
     }
-    return c.title;
+    return c;
 }
+
+string cachedHeaderTitle(int id, const Entry &e) { return cachedHeaderMeta(id, e).title; }
 
 void formatSlotRow(void *row, int id, unsigned mode) {
     if (!row || id < 0 || id >= 83 || !db)
@@ -567,13 +603,24 @@ void formatSlotRow(void *row, int id, unsigned mode) {
     const unsigned actionHash = (mode == 1) ? kActionLoad : (occupied ? kActionOverwrite : kActionSave);
     const unsigned char canDelete = (occupied && !e.locked && !cpRef) ? 1u : 0u;
     const unsigned char canAction = (mode == 1) ? (occupied ? 1u : 0u) : ((isManualPool && !e.locked) ? 1u : 0u);
-    const U thumbKey = occupied ? thumbs::requestSlotThumb(id, e.seq) : 0ULL;
+    unsigned texDict = 0;
+    U thumbKey = 0ULL;
+    if (occupied) {
+        // Manual saves always use the exact native chapter artwork (matching vanilla manual saves).
+        // Auto/Story/Exit saves use live DX12 gameplay screenshots, falling back to native artwork if no thumb exists.
+        if (!isManualPool)
+            thumbKey = thumbs::requestSlotThumb(id, e.seq);
+        if (!thumbKey) {
+            const auto &hm = cachedHeaderMeta(id, e);
+            lookupNativeArtworkRaw(hm.metaFlags, texDict, thumbKey);
+        }
+    }
 
     auto *p = static_cast<unsigned char *>(row);
     setAtStringRaw(p + 0x38, title.c_str());
     setAtStringRaw(p + 0x40, colDate.c_str());
     setAtStringRaw(p + 0x48, colTime.c_str());
-    writeRowFieldsRaw(row, thumbKey, descHash, actionHash, occupied ? 1u : 0u, canDelete, canAction);
+    writeRowFieldsRaw(row, thumbKey, descHash, actionHash, occupied ? 1u : 0u, canDelete, canAction, texDict);
 }
 
 void formatVanillaRow(void *row, unsigned slotId, unsigned mode) {

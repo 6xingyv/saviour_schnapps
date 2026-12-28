@@ -126,17 +126,20 @@ bool onWorker0B(void *job) {
 void onSaveSerialize() {
     if (ready && precise) {
         bool needCapture = false;
+        bool captureThumb = false;
         U token = 0;
         {
             lock_guard l(guard);
             if (writing && !writing->opened &&
                 (!workerToken || workerToken == writing->token)) {
                 needCapture = true;
+                captureThumb = (writing->kind != Manual);
                 token = writing->token;
             }
         }
         if (needCapture) {
-            thumbs::requestCaptureForWrite(token, true);
+            if (captureThumb)
+                thumbs::requestCaptureForWrite(token, true);
             Pose live = capture(player());
             if (live.valid()) {
                 lock_guard l(guard);

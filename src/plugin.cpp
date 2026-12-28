@@ -1409,7 +1409,8 @@ void monitor() {
         activeIoConfirmPending = false;
         activeIoConfirmedAt = 0;
         clearActiveIoIfIdle();
-        thumbs::onSlotCommitted(w.id, committedSeq, w.token);
+        if (w.kind != Manual)
+            thumbs::onSlotCommitted(w.id, committedSeq, w.token);
         if (w.event && (w.kind == Auto || w.kind == Story))
             committedEvents.emplace(w.kind, w.event);
         noticeLocalized(format("救世干酒 · 已保存 #{:02} ({})", w.id + 1, triggerNameUtf8(w.trigger, true)),

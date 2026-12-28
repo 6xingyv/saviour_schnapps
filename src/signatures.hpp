@@ -15,6 +15,7 @@ constexpr Signature signatures[]={
  {0x14f55e0,0xbcc9b8bc26f4aed9ULL},
  {0x1517f60,0x17767e365c68ab8eULL},
  {0x15be960,0x83d5cfc0fa54e6e1ULL},
+ {0x1787c50,0x1ad21a9db9cd9b9dULL},
  {0x19699d0,0x1127849930d75c05ULL},
  {0x19e9f70,0xfbcc0e99239aaddfULL},
  {0x1a2fed0,0x1ccf2fd2879547b0ULL},
