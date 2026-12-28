@@ -844,7 +844,7 @@ inline bool saveMidMissionCheckpoint() {
 
     const Entry &baseEntry = db->book.slots[baseId];
     CheckpointSave rec{};
-    rec.timestamp = now();
+    rec.timestamp = U(time(nullptr));
     rec.missionScriptHash = live.scriptHash;
     rec.missionContentId = live.contentId;
     rec.checkpointHash = live.checkpointHash;
