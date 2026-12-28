@@ -630,15 +630,32 @@ void formatCheckpointRow(void *row, int cpIdx) {
     string cpTag = zh ? format("检查点 #{} [{:08X}]", c.checkpointOrd, c.checkpointHash)
                       : format("Checkpoint #{} [{:08X}]", c.checkpointOrd, c.checkpointHash);
 
+    string cpSavedStr;
+    if (c.timestamp >= 946684800ULL && c.timestamp < 4102444800ULL) {
+        time_t tt = static_cast<time_t>(c.timestamp);
+        tm lt{};
+        if (localtime_s(&lt, &tt) == 0)
+            cpSavedStr = format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                                lt.tm_hour, lt.tm_min, lt.tm_sec);
+    }
+
     string desc;
     if (zh) {
-        desc = format("任务中途检查点存档（序号 #{}）\n任务：{} ({:08X})\n{} · 场景：{}\n关联基础槽：#{:02}（序号 #{}）\n状态：{}\n\n说明：读档将先加载基础存档 #{:02}，再通过 0x2AF7/0x6894 从该检查点重新启动任务（恢复检查点状态，而非帧瞬间世界快照）。\n选择可切换「继续主线」或「独立重玩」。",
+        desc = format("任务中途检查点存档（序号 #{}）\n任务：{} ({:08X})\n{} · 场景：{}\n关联基础槽：#{:02}（序号 #{}）\n状态：{}",
                       c.seq, mName, c.missionScriptHash, cpTag, c.scene[0] ? c.scene : "-", c.baseSlotId + 1,
-                      c.baseSlotSeq, c.locked ? "已收藏/锁定" : "可删除", c.baseSlotId + 1);
+                      c.baseSlotSeq, c.locked ? "已收藏/锁定" : "可删除");
+        if (!cpSavedStr.empty())
+            desc += format("\n保存时间：{}", cpSavedStr);
+        desc += format("\n\n说明：读档将先加载基础存档 #{:02}，再通过 0x2AF7/0x6894 从该检查点重新启动任务（恢复检查点状态，而非帧瞬间世界快照）。\n选择可切换「继续主线」或「独立重玩」。",
+                       c.baseSlotId + 1);
     } else {
-        desc = format("Mid-Mission Checkpoint Save (Seq #{})\nMission: {} ({:08X})\n{} | Scene: {}\nBase Save Slot: #{:02} (Seq #{})\nStatus: {}\n\nNote: Loading restores Base Slot #{:02} first, then relaunches the mission at this checkpoint via 0x2AF7/0x6894 (restores checkpoint state, not a mid-frame entity snapshot).\nSelect to choose Continue Story or Standalone Replay.",
+        desc = format("Mid-Mission Checkpoint Save (Seq #{})\nMission: {} ({:08X})\n{} | Scene: {}\nBase Save Slot: #{:02} (Seq #{})\nStatus: {}",
                       c.seq, mName, c.missionScriptHash, cpTag, c.scene[0] ? c.scene : "-", c.baseSlotId + 1,
-                      c.baseSlotSeq, c.locked ? "Pinned / Locked" : "Deletable", c.baseSlotId + 1);
+                      c.baseSlotSeq, c.locked ? "Pinned / Locked" : "Deletable");
+        if (!cpSavedStr.empty())
+            desc += format("\nSaved At: {}", cpSavedStr);
+        desc += format("\n\nNote: Loading restores Base Slot #{:02} first, then relaunches the mission at this checkpoint via 0x2AF7/0x6894 (restores checkpoint state, not a mid-frame entity snapshot).\nSelect to choose Continue Story or Standalone Replay.",
+                       c.baseSlotId + 1);
     }
     const unsigned descHash = setDescText(100 + cpIdx, desc);
     U thumbKey = thumbs::requestCheckpointThumb(cpIdx, c.seq);
