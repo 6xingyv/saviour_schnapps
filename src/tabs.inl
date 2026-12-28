@@ -341,6 +341,9 @@ struct Tabs {
                         addLiveActionRow(true);
                     for (int id = 32; id < 62; ++id)
                         addSlotRow(id);
+                    for (unsigned nid : vanillaIds)
+                        if (nid < 15)
+                            addVanillaRow(nid);
                 } else {
                     for (int id : collectSlotsSorted(32, 30))
                         addSlotRow(id);
@@ -349,7 +352,7 @@ struct Tabs {
                             addVanillaRow(nid);
                 }
             } else if (activeTab == 2) {
-                if (mode == 1 && (vanillaMask & 0x8000u))
+                if (vanillaMask & 0x8000u)
                     addVanillaRow(15);
                 for (int id : collectSlotsSorted(62, 20))
                     addSlotRow(id);
