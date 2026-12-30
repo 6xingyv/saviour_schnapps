@@ -500,9 +500,7 @@ struct Image {
         return img;
     }
 
-    U publish(const fs::path &root, const string &name) const {
-        if (!name.starts_with("SS0"))
-            throw runtime_error("reserved destination");
+    U publishTo(const fs::path &root, const string &name) const {
         auto dir = folder(root, name);
         fs::create_directories(dir);
         U v = latest(dir) + 1;
@@ -516,6 +514,16 @@ struct Image {
             throw runtime_error("publish failed");
         return v;
     }
+
+    U publish(const fs::path &root, const string &name) const {
+        if (!name.starts_with("SS0"))
+            throw runtime_error("reserved destination");
+        return publishTo(root, name);
+    }
+
+    // Mirrors a verified Exit save into the native rolling autosave slot (SARC0015)
+    // so the next game launch automatically resumes from the Exit save.
+    U publishAutosaveMirror(const fs::path &root) const { return publishTo(root, "SARC0015"); }
 };
 
 struct Store {
