@@ -108,10 +108,12 @@ struct Read {
     bool vanillaOnly = false;
     bool findLogged = false;
     bool findPartnerLogged = false;
+    bool bagGuardLogged = false;
     U pedLo = 0, pedHi = 0;
     ExtPose ext{};
 };
 Read loading;
+U vanillaLoadReadAt = 0;
 
 // Direct lock-free read of IS_LOADING_SCREEN_ACTIVE backing dword (verified at 0x4f862d0 -> [base + 0x7453ed0]).
 bool loadingScreenNow() { return base && get<unsigned>(base, 0x7453ed0) != 0; }
@@ -133,6 +135,7 @@ void clearActiveIoIfIdle() {
 
 Handler timer, autosave, mission, missionFlagFn, clockSet, respawn, findSpawn;
 Handler deadFn, bustedFn, playingFn, slotCount, removeItemsFn, removeItemFn;
+Handler moveItemFn, filledCarryFn, deleteCarriableFn;
 Handler regStructFn, regCallbackFn, boostFn0, boostFn1, boostFn2, conditionFn;
 
 struct SaveCallback {
@@ -237,9 +240,11 @@ int onOpen(void *p, const char *n, void **out) {
     U serial = 0;
     int armedId = -1;
     bool armedFromSarc15 = false;
+    int openedNativeRow = -1;
     {
         lock_guard l(guard);
         const int r = nativeRow(n);
+        openedNativeRow = r;
         if (activeIoSlot >= 0 && !writing && r == 0) {
             int i = activeIoSlot;
             physical = activeIoLegacyJ83 ? legacyNameOf(i, activeIoBank) : nameOf(i, activeIoBank);
@@ -284,6 +289,9 @@ int onOpen(void *p, const char *n, void **out) {
                        armedId, serial, physical, armedFromSarc15, loading.pose.x, loading.pose.y, loading.pose.z,
                        loading.ext.playerBagSlot, loading.ext.partner.valid, loading.ext.vehicleCount));
         }
+    } else if (readContainer && !serial && openedNativeRow >= 0 && openedNativeRow <= 15 && result >= 0 && *out) {
+        lock_guard l(guard);
+        vanillaLoadReadAt = now();
     }
     return result;
 }
@@ -715,11 +723,25 @@ void onPlaying(Ctx *c) {
     }
 }
 
+bool loadCarriableGuardActive() {
+    if (!precise)
+        return false;
+    const U t = now();
+    if (loading.spawn && t - loading.spawn < 30000)
+        return true;
+    if (loadingScreen || loadingScreenNow()) {
+        if (loading.opened && t - loading.opened < 90000)
+            return true;
+        if (vanillaLoadReadAt && t - vanillaLoadReadAt < 90000)
+            return true;
+    }
+    return false;
+}
+
 bool stashGuardActive(unsigned invId) {
     if ((invId & 0xFFFFFFF0u) != 0xC0000000u)
         return false;
-    return precise && loading.opened && (loadingScreen || loadingScreenNow()) && now() - loading.opened < 90000 &&
-           loading.pose.valid();
+    return loadCarriableGuardActive();
 }
 
 void inventoryCount(Ctx *c) {
@@ -754,6 +776,96 @@ void onRemoveItem(Ctx *c) {
         }
     }
     removeItemFn(c);
+}
+
+void onMoveItem(Ctx *c) {
+    if (normal(c, 2) && c->result) {
+        bool block = false;
+        {
+            lock_guard l(guard);
+            block = stashGuardActive(unsigned(c->args[0]));
+            if (block && !loading.bagGuardLogged) {
+                loading.bagGuardLogged = true;
+                log(format("stash-guard blocked inventory move inv={:x}", unsigned(c->args[0])));
+            }
+        }
+        if (block) {
+            *c->result = 0;
+            return;
+        }
+    }
+    moveItemFn(c);
+}
+
+thread_local bool inCarriableHook = false;
+
+void onFilledCarrySlots(Ctx *c) {
+    if (normal(c, 2) && c->result && !inCarriableHook) {
+        bool active = false;
+        unsigned partnerHash = 0;
+        {
+            lock_guard l(guard);
+            active = loadCarriableGuardActive();
+            partnerHash = loading.ext.partner.valid ? loading.ext.partner.charHash : 0u;
+        }
+        if (active) {
+            inCarriableHook = true;
+            Val q{c->args[0], c->args[1]};
+            Val pl = player();
+            Val pt = resolvePartnerPed(partnerHash);
+            bool match = q.valid() && ((exists(pl) && q == pl) || (exists(pt) && q == pt));
+            inCarriableHook = false;
+            if (match) {
+                lock_guard l(guard);
+                if (!loading.bagGuardLogged) {
+                    loading.bagGuardLogged = true;
+                    log("carriable-guard hid filled carry slots during load");
+                }
+                *c->result = 0;
+                return;
+            }
+        }
+    }
+    filledCarryFn(c);
+}
+
+void onDeleteCarriable(Ctx *c) {
+    if (normal(c, 1) && c->args[0] && !inCarriableHook) {
+        bool active = false;
+        unsigned partnerHash = 0;
+        {
+            lock_guard l(guard);
+            active = loadCarriableGuardActive();
+            partnerHash = loading.ext.partner.valid ? loading.ext.partner.charHash : 0u;
+        }
+        if (active) {
+            inCarriableHook = true;
+            Val ent = get<Val>(reinterpret_cast<void *>(c->args[0]), 0);
+            bool block = false;
+            unsigned itemHash = 0;
+            if (exists(ent)) {
+                Val pl = player();
+                Val pt = resolvePartnerPed(partnerHash);
+                Val carPed = carrierAsPed(ent);
+                if (carPed.valid() && ((exists(pl) && carPed == pl) || (exists(pt) && carPed == pt)))
+                    block = true;
+                if (!block && exists(pl) &&
+                    (attachedAtSlot(pl, kSlotDuffleBack) == ent || attachedAtSlot(pl, kSlotLeftHand) == ent))
+                    block = true;
+                if (!block && exists(pt) &&
+                    (attachedAtSlot(pt, kSlotDuffleBack) == ent || attachedAtSlot(pt, kSlotLeftHand) == ent))
+                    block = true;
+                if (block)
+                    itemHash = objectItemHash(ent);
+            }
+            inCarriableHook = false;
+            if (block) {
+                log(format("carriable-delete blocked item={:x}", itemHash));
+                return;
+            }
+        }
+    }
+    deleteCarriableFn(c);
 }
 
 void onRegStruct(Ctx *c) {
@@ -1104,6 +1216,7 @@ void onSpawn(Ctx *c) {
     if (precise && loading.opened && t - loading.opened < 180000 && loading.pose.valid() &&
         (inLoad || t - loading.opened < 30000)) {
         committedEvents.clear();
+        vanillaLoadReadAt = 0;
         loading.spawn = t;
         loading.stable = 0;
         loading.pedKnown = false;
@@ -1120,6 +1233,7 @@ void onSpawn(Ctx *c) {
     if (precise && inLoad && isfinite(eng[0]) && isfinite(eng[1]) && isfinite(eng[2]) &&
         (fabsf(eng[0]) + fabsf(eng[1]) > 1.0f)) {
         committedEvents.clear();
+        vanillaLoadReadAt = 0;
         loading = {};
         loading.spawn = t;
         loading.vanillaOnly = true;
@@ -1129,6 +1243,7 @@ void onSpawn(Ctx *c) {
     if (loading.opened || loading.selected)
         log(format("onSpawn skipped id={} opened={} inLoad={} valid={}", loading.id, loading.opened != 0, inLoad,
                    loading.pose.valid()));
+    vanillaLoadReadAt = 0;
     loading = {};
 }
 
@@ -1592,13 +1707,16 @@ void install() {
     add(0x4468b10, onTerminateThread, termThreadFn);
     add(0x4461290, onRequestThreadExit, reqThreadExitFn);
 
-    // Exact load: read verification, respawn, inventory stash guard, vehicle checkpoint callback, boosts
+    // Exact load: read verification, respawn, inventory/carriable stash guard, vehicle checkpoint callback, boosts
     add(0x28d36d0, onReadPoll, readPollFn);
     add(0x4461c00, onSpawn, respawn);
     add(0x3c18f90, onFind, findSpawn);
     add(0x3e8a0d0, inventoryCount, slotCount);
     add(0x4a8c000, onRemoveItems, removeItemsFn);
     add(0x4a8bfa0, onRemoveItem, removeItemFn);
+    add(0x3e8afa0, onMoveItem, moveItemFn);
+    add(0x3c0bbc0, onFilledCarrySlots, filledCarryFn);
+    add(0x3c06f40, onDeleteCarriable, deleteCarriableFn);
     add(0x450b390, onRegStruct, regStructFn);
     add(0x450b2e0, onRegCallback, regCallbackFn);
     add(0x29dc250, onRunCallbacks, runCallbacksFn);
