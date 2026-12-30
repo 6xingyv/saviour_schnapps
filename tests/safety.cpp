@@ -31,8 +31,32 @@ int main() {
     memcpy(img.header.data(), fields, sizeof fields);
     auto name = nameOf(0, 1);
     auto v = img.publish(root, name);
-    s.commit(0, 1, v, {}, img.hash());
+    ExtPose ext0{};
+    ext0.playerBagSlot = 0x2A0DE6F6u;
+    ext0.playerBagModel = 0x11223344u;
+    ext0.partner.valid = 1;
+    ext0.partner.charHash = 0xA1B2C3D4u;
+    ext0.partner.hasPersPos = 1;
+    ext0.partner.persX = 120.5f;
+    ext0.partner.persY = -450.25f;
+    ext0.partner.persZ = 18.0f;
+    ext0.vehicleCount = 1;
+    ext0.vehicles[0].model = 0x55667788u;
+    ext0.vehicles[0].vehId = 42;
+    ext0.vehicles[0].vx = 125.0f;
+    ext0.vehicles[0].vy = -440.0f;
+    ext0.vehicles[0].vz = 18.2f;
+    s.commit(0, 1, v, {}, img.hash(), 0, 0, TriggerManual, "Test", &ext0);
     assert(Store(root).matches(0) && s.book.next(0, 32) == 1);
+    auto reloaded = Store(root);
+    auto loadedExt = reloaded.extOf(0, reloaded.book.slots[0].seq);
+    assert(loadedExt.seq == reloaded.book.slots[0].seq && loadedExt.playerBagSlot == 0x2A0DE6F6u &&
+           loadedExt.partner.valid == 1 && loadedExt.partner.charHash == 0xA1B2C3D4u &&
+           loadedExt.vehicleCount == 1 && loadedExt.vehicles[0].vehId == 42);
+    assert(reloaded.extOf(0, reloaded.book.slots[0].seq + 1).seq == 0);
+    reloaded.clearExt(0);
+    assert(Store(root).extOf(0, reloaded.book.slots[0].seq).seq == 0);
+    s = Store(root);
 
     // Record a mid-mission checkpoint referencing slot 0 -> slot 0 becomes base-protected.
     CheckpointSave cp{};

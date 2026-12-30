@@ -178,6 +178,62 @@ struct Pose {
     }
 };
 
+// Extended per-slot state persisted in backwards-compatible sidecar <SCID>.SaviourSchnapps.ext.bin
+// (keeps <SCID>.SaviourSchnapps.bin 100% binary-compatible across v0.1.0 / v0.1.1 / newer builds).
+constexpr int kMaxSavedVehicles = 8;
+
+struct SavedVehicle {
+    U model = 0;
+    unsigned vehId = 0;
+    unsigned vehTyres = 0;
+    unsigned engineOn = 0;
+    unsigned airborne = 0, water = 0;
+    float vx = 0, vy = 0, vz = 0, vheading = 0;
+    float rx = 0, ry = 0, rz = 0;
+    float engine = -1.0f, body = -1.0f, tank = -1.0f, petrol = -1.0f, dirt = -1.0f;
+    float velocity[3]{};
+
+    bool valid() const {
+        return model != 0 && isfinite(vx) && isfinite(vy) && isfinite(vz) && isfinite(vheading) &&
+               abs(vx) < 50000.0f && abs(vy) < 50000.0f && abs(vz) < 50000.0f && (abs(vx) + abs(vy) > 1.0f);
+    }
+};
+
+struct PartnerPose {
+    unsigned valid = 0;
+    unsigned charHash = 0;     // PLAYER::_GET_PARTNER_PLAYER_CHARACTER_HASH()
+    unsigned switchActive = 0; // PLAYER::_IS_SWITCH_PARTNER_ACTIVE()
+    unsigned pedSpawned = 0;   // Partner ped existed at save serialization time
+    unsigned inVehicle = 0;
+    unsigned sameVehicle = 0;  // 1 = riding in active protagonist's vehicle
+    int seat = -1;
+    U pedModel = 0;
+    float x = 0, y = 0, z = 0, yaw = 0;
+    float persX = 0, persY = 0, persZ = 0;
+    unsigned hasPersPos = 0;
+    unsigned hasVehicle = 0;
+    SavedVehicle vehicle{};
+    unsigned bagSlot = 0;      // Hash("human_duffle_back") or Hash("human_left_hand")
+    U bagModel = 0;
+    unsigned bagItemHash = 0;
+};
+
+struct ExtPose {
+    U seq = 0; // Must match Entry::seq to be applied on load
+    unsigned playerBagSlot = 0;
+    U playerBagModel = 0;
+    unsigned playerBagItemHash = 0;
+    PartnerPose partner{};
+    unsigned vehicleCount = 0;
+    SavedVehicle vehicles[kMaxSavedVehicles]{};
+};
+
+struct ExtBook {
+    U magic = 0x5353455800000001ULL;
+    ExtPose slots[83]{};
+    U checksum = 0;
+};
+
 struct Entry {
     U seq = 0, hash = 0, version = 0;
     U eventKey = 0;
@@ -463,12 +519,15 @@ struct Image {
 };
 
 struct Store {
-    fs::path root, file;
+    fs::path root, file, extFile;
     Book book;
+    ExtBook extBook;
 
     bool importedLegacy = false;
 
-    explicit Store(fs::path p) : root(p), file(p.parent_path() / (p.filename().wstring() + L".SaviourSchnapps.bin")) {
+    explicit Store(fs::path p)
+        : root(p), file(p.parent_path() / (p.filename().wstring() + L".SaviourSchnapps.bin")),
+          extFile(p.parent_path() / (p.filename().wstring() + L".SaviourSchnapps.ext.bin")) {
         if (fs::exists(file)) {
             auto s = bytes(file);
             if (s.size() != sizeof book)
@@ -513,6 +572,19 @@ struct Store {
                 }
             }
         }
+        if (fs::exists(extFile)) {
+            try {
+                auto s = bytes(extFile);
+                if (s.size() == sizeof extBook) {
+                    ExtBook loaded{};
+                    memcpy(&loaded, s.data(), sizeof loaded);
+                    if (loaded.magic == ExtBook{}.magic &&
+                        loaded.checksum == digest(&loaded, offsetof(ExtBook, checksum)))
+                        extBook = loaded;
+                }
+            } catch (const exception &) {
+            }
+        }
     }
 
     void replace(Book b) {
@@ -522,6 +594,30 @@ struct Store {
             !MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING))
             throw runtime_error("index commit failed");
         book = b;
+    }
+
+    void replaceExt(ExtBook eb) {
+        eb.checksum = digest(&eb, offsetof(ExtBook, checksum));
+        fs::path temp = extFile.wstring() + format(L".{}.tmp", GetCurrentProcessId());
+        if (!writeFile(temp, &eb, sizeof eb) ||
+            !MoveFileExW(temp.c_str(), extFile.c_str(), MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING))
+            return;
+        extBook = eb;
+    }
+
+    ExtPose extOf(int i, U seq) const {
+        if (i < 0 || i >= 83 || !seq)
+            return {};
+        const auto &ep = extBook.slots[i];
+        return ep.seq == seq ? ep : ExtPose{};
+    }
+
+    void clearExt(int i) {
+        if (i < 0 || i >= 83 || !extBook.slots[i].seq)
+            return;
+        auto eb = extBook;
+        eb.slots[i] = {};
+        replaceExt(eb);
     }
 
     void toggle(int i) {
@@ -545,7 +641,7 @@ struct Store {
     }
 
     void commit(int i, unsigned bank, U v, Pose pose, U expected, U eventKey = 0, unsigned missionNode = 0,
-                unsigned trigger = TriggerManual, string_view label = {}) {
+                unsigned trigger = TriggerManual, string_view label = {}, const ExtPose *ext = nullptr) {
         if (i < 0 || i >= 83)
             throw runtime_error("invalid slot");
         auto b = book;
@@ -570,6 +666,14 @@ struct Store {
         copyStrField(nextEntry.label, sizeof(nextEntry.label), label);
         e = nextEntry;
         replace(b);
+        auto eb = extBook;
+        if (ext) {
+            eb.slots[i] = *ext;
+            eb.slots[i].seq = nextEntry.seq;
+        } else {
+            eb.slots[i] = {};
+        }
+        replaceExt(eb);
     }
 
     // Records a mid-mission checkpoint save (deduplicating same mission + checkpoint + base slot).

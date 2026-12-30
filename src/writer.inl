@@ -140,13 +140,17 @@ void onSaveSerialize() {
         if (needCapture) {
             if (captureThumb)
                 thumbs::requestCaptureForWrite(token, true);
-            Pose live = capture(player());
+            Val p = player();
+            Pose live = capture(p);
             if (live.valid()) {
+                ExtPose liveExt = captureExt(p, live);
                 lock_guard l(guard);
                 if (writing && writing->token == token && !writing->opened) {
                     writing->pose = live;
-                    log(format("serialize-capture token={} kind={} x={:.1f} y={:.1f} z={:.1f} hp={}",
-                               token, int(writing->kind), live.x, live.y, live.z, live.hp));
+                    writing->ext = liveExt;
+                    log(format("serialize-capture token={} kind={} x={:.1f} y={:.1f} z={:.1f} hp={} bag={:x} partner={} vehs={}",
+                               token, int(writing->kind), live.x, live.y, live.z, live.hp, liveExt.playerBagSlot,
+                               liveExt.partner.valid, liveExt.vehicleCount));
                 }
             }
         }
