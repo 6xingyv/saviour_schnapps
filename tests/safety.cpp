@@ -31,6 +31,8 @@ int main() {
     memcpy(img.header.data(), fields, sizeof fields);
     auto name = nameOf(0, 1);
     auto v = img.publish(root, name);
+    auto mv = img.publishAutosaveMirror(root);
+    assert(mv == 1 && Image::read(root, "SARC0015", mv).hash() == img.hash());
     ExtPose ext0{};
     ext0.playerBagSlot = 0x2A0DE6F6u;
     ext0.playerBagModel = 0x11223344u;

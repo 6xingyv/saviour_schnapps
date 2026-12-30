@@ -260,7 +260,7 @@ int onOpen(void *p, const char *n, void **out) {
                 if (ver) {
                     U h = Image::read(db->root, "SARC0015", ver).hash();
                     int best = -1;
-                    for (int i = 62; i < 82; ++i) {
+                    for (int i = 62; i < 83; ++i) {
                         const auto &e = db->book.slots[i];
                         if (e.seq && e.hash == h && e.pose.valid() &&
                             (best < 0 || e.seq > db->book.slots[best].seq))
@@ -1616,6 +1616,15 @@ void monitor() {
         log(format("committed id={} version={} sequence={} trigger={}", w.id, ver, db->book.serial, w.trigger));
         if (isExit) {
             if (db->matches(82)) {
+                try {
+                    const auto &exitSlot = db->book.slots[82];
+                    auto exitImg = Image::read(db->root, containerOf(82, exitSlot), exitSlot.version);
+                    U mirrorVer = exitImg.publishAutosaveMirror(db->root);
+                    if (Image::read(db->root, "SARC0015", mirrorVer).hash() == exitImg.hash())
+                        log(format("exit snapshot mirrored to SARC0015 version={}", mirrorVer));
+                } catch (const exception &e) {
+                    log(format("exit SARC0015 mirror warning: {}", e.what()));
+                }
                 noticeLocalized("救世干酒 · 退出槽校验成功，正在退出游戏…",
                                 "Saviour Schnapps - Exit slot verified. Exiting...");
                 nativeui::exitVerifiedAt.store(now(), memory_order_release);
