@@ -334,6 +334,21 @@ struct Extras {
         if (outfitPhase == 1) {
             if (nowMs - outfitAt < 2000)
                 return;
+            // Skip re-applying appearance if the loaded ped already wears the exact saved outfit
+            // (avoids redundant 0x3e82a30 swaps that can disturb attached accessories/duffel bags).
+            Pose cur{};
+            clothes(ped, cur);
+            if (cur.count == saved.count) {
+                U a[128]{}, b[128]{};
+                memcpy(a, cur.items, cur.count * sizeof(U));
+                memcpy(b, saved.items, saved.count * sizeof(U));
+                sort(a, a + cur.count);
+                sort(b, b + saved.count);
+                if (equal(a, a + cur.count, b)) {
+                    outfitPhase = 0;
+                    return;
+                }
+            }
             collection = call(0x3e8f4a0).lo();
             if (collection == UINT_MAX) {
                 outfitPhase = 0;
