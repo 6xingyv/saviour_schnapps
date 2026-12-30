@@ -24,9 +24,14 @@ inline void clothes(Val ped, Pose &out) {
     call(0x3e8ee50, {id});
 }
 
-inline Val findSavedVehicle(const Pose &s, float *outDist = nullptr) {
+inline Val findVehicleBySaved(const SavedVehicle &s, float *outDist = nullptr) {
     Val best{};
-    float radius = s.vehId ? 800.0f : 12.0f;
+    if (!s.valid()) {
+        if (outDist)
+            *outDist = 1e9f;
+        return best;
+    }
+    float radius = s.vehId ? 800.0f : 14.0f;
     float bestD2 = radius * radius * 4.0f;
     U set = call(0x3e83890, {1}).a;
     if (set) {
@@ -36,7 +41,7 @@ inline Val findSavedVehicle(const Pose &s, float *outDist = nullptr) {
         for (int k = 0; k < sz && k < 512; ++k) {
             U item = call(0x3e85c20, {U(k), set}).a;
             Val h = call(0x3e88100, {item});
-            if (!exists(h) || model(h) != s.vehicle)
+            if (!exists(h) || model(h) != s.model)
                 continue;
             if (s.vehId && vehicleDecorId(h) != s.vehId)
                 continue;
@@ -53,8 +58,8 @@ inline Val findSavedVehicle(const Pose &s, float *outDist = nullptr) {
     }
     if (!best.valid() && !s.vehId) {
         Val at = vxyz(s.vx, s.vy, s.vz);
-        Val nearVeh = call(0x4a824c0, {at.a, at.b, bit_cast<unsigned>(8.0f), s.vehicle, 70});
-        if (exists(nearVeh) && model(nearVeh) == s.vehicle) {
+        Val nearVeh = call(0x4a824c0, {at.a, at.b, bit_cast<unsigned>(8.0f), s.model, 70});
+        if (exists(nearVeh) && model(nearVeh) == s.model) {
             best = nearVeh;
             bestD2 = 0.0f;
         }
@@ -64,8 +69,55 @@ inline Val findSavedVehicle(const Pose &s, float *outDist = nullptr) {
     return best;
 }
 
+inline Val findSavedVehicle(const Pose &s, float *outDist = nullptr) {
+    SavedVehicle sv{};
+    sv.model = s.vehicle;
+    sv.vehId = s.vehId;
+    sv.vx = s.vx;
+    sv.vy = s.vy;
+    sv.vz = s.vz;
+    sv.vheading = s.vheading;
+    return findVehicleBySaved(sv, outDist);
+}
+
+inline float headingDeltaDeg(float a, float b) {
+    float d = fmodf(fabsf(a - b), 360.0f);
+    return d > 180.0f ? (360.0f - d) : d;
+}
+
+inline void applySavedVehicleProps(Val v, const SavedVehicle &sv, bool movePose) {
+    if (!exists(v) || !sv.valid())
+        return;
+    const bool ground = standsOnGround(sv.model);
+    if (movePose) {
+        Val pos = vxyz(sv.vx, sv.vy, ground ? sv.vz + 0.3f : sv.vz);
+        call(0x3c135b0, {v.a, v.b, pos.a, pos.b, bit_cast<unsigned>(sv.vheading), 0, 0, 0});
+        if (ground)
+            call(0x4a94020, {v.a, v.b, 1, 0, 0});
+        else {
+            Val rot = vxyz(sv.rx, sv.ry, sv.rz);
+            call(0x3c14d00, {v.a, v.b, rot.a, rot.b, 2, 1});
+        }
+    }
+    if (isfinite(sv.body) && sv.body >= 0.0f && sv.body <= 1.0f)
+        call(0x4a91fd0, {v.a, v.b, bit_cast<unsigned>(sv.body)});
+    if (isfinite(sv.engine) && sv.engine >= 0.0f && sv.engine <= 1.0f)
+        call(0x4a93100, {v.a, v.b, bit_cast<unsigned>(sv.engine)});
+    if (isfinite(sv.tank) && sv.tank >= 0.0f && sv.tank <= 1.0f)
+        call(0x4a94170, {v.a, v.b, bit_cast<unsigned>(sv.tank)});
+    if (isfinite(sv.petrol) && sv.petrol >= 0.0f && sv.petrol <= 1.0f)
+        call(0x4a90d90, {v.a, v.b, bit_cast<unsigned>(sv.petrol)});
+    if (isfinite(sv.dirt) && sv.dirt >= 0.0f && sv.dirt <= 1.0f)
+        call(0x4a92aa0, {v.a, v.b, bit_cast<unsigned>(sv.dirt)});
+    for (unsigned t = 0; t < 8; ++t) {
+        if ((sv.vehTyres & (1u << t)) && !call(0x4a8aaf0, {v.a, v.b, t, 0}).lo())
+            call(0x4a94c70, {v.a, v.b, t, 0, bit_cast<unsigned>(1000.0f)});
+    }
+}
+
 struct Extras {
     Pose saved{};
+    ExtPose ext{};
     U since = 0;
     unsigned collection = UINT_MAX;
     int outfitPhase = 0; // 0 idle, 1 wait, 2 load, 3 verify
@@ -78,6 +130,17 @@ struct Extras {
     U rearmUntil = 0;
     U posGuardUntil = 0;
     int posSnaps = 0;
+
+    // Dual-protagonist (Partner) & multi-vehicle restore state (active for up to 20s post-load).
+    bool partnerPersApplied = false;
+    bool partnerPersReverified = false;
+    bool partnerSeated = false;
+    int partnerPosSnaps = 0;
+    U lastPartnerCheckMs = 0;
+    int partnerVehStep = 0; // 0 wait game vehicle, 1 model requested, 2 spawn submitted, 3 done
+    U lastExtraVehCheckMs = 0;
+    int extraVehSnaps[kMaxSavedVehicles]{};
+    bool extraVehSettled[kMaxSavedVehicles]{};
 
     void releaseHold(Val ped) {
         if (!held)
@@ -97,12 +160,15 @@ struct Extras {
             call(0x3e8ee50, {collection});
         if (vehicleStep == 1 || vehicleStep == 2)
             call(0x4460770, {saved.vehicle});
+        if ((partnerVehStep == 1 || partnerVehStep == 2) && ext.partner.hasVehicle && ext.partner.vehicle.model)
+            call(0x4460770, {ext.partner.vehicle.model});
         *this = {};
     }
 
-    void begin(const Pose &s) {
+    void begin(const Pose &s, const ExtPose &e = {}) {
         close();
         saved = s;
+        ext = e;
         since = GetTickCount64();
         outfitPhase = (s.count && s.count <= size(s.items)) ? 1 : 0;
         outfitAt = since;
@@ -110,6 +176,14 @@ struct Extras {
         rearmUntil = since + 3500;
         posGuardUntil = (!s.inVehicle && s.valid()) ? (since + 1500) : 0;
         posSnaps = 0;
+        // Apply partner PERSCHAR position immediately so switching or streaming places them at saved coordinates.
+        if (ext.partner.valid && ext.partner.charHash && ext.partner.hasPersPos) {
+            Val pc = queryPerschar(ext.partner.charHash);
+            if (pc.valid()) {
+                setPerscharPos(pc, ext.partner.persX, ext.partner.persY, ext.partner.persZ);
+                partnerPersApplied = true;
+            }
+        }
     }
 
     void holdForSpecialPhase(Val ped) {
@@ -141,16 +215,16 @@ struct Extras {
         }
     }
 
-    bool submitVehicleSpawn() {
+    bool submitVehicleSpawnFor(U vehModel, float vx, float vy, float vz, float vheading) {
         alignas(16) unsigned char req[192]{};
         auto put = [&](unsigned at, auto val) { memcpy(req + at, &val, sizeof val); };
-        const bool ground = standsOnGround(saved.vehicle);
-        put(0, saved.vehicle);
+        const bool ground = standsOnGround(vehModel);
+        put(0, vehModel);
         put(28, -1);
-        put(32, saved.vx);
-        put(36, saved.vy);
-        put(40, ground ? saved.vz + 0.35f : saved.vz);
-        put(48, saved.vheading);
+        put(32, vx);
+        put(36, vy);
+        put(40, ground ? vz + 0.35f : vz);
+        put(48, vheading);
         req[58] = req[69] = 1;
         put(84, 3.0f);
         put(96, 9);
@@ -160,6 +234,10 @@ struct Extras {
         int status = 0;
         auto id = entry<unsigned (*)(void *, void *, int *)>(0x4abe250)(req, callbacks, &status);
         return id != UINT_MAX;
+    }
+
+    bool submitVehicleSpawn() {
+        return submitVehicleSpawnFor(saved.vehicle, saved.vx, saved.vy, saved.vz, saved.vheading);
     }
 
     void finishVehicle(Val ped, Val v, float dist, bool created) {
@@ -315,6 +393,159 @@ struct Extras {
         }
     }
 
+    void updatePartner(Val ped, U elapsed, U nowMs) {
+        const auto &pt = ext.partner;
+        if (!pt.valid || !pt.charHash)
+            return;
+        if (nowMs - lastPartnerCheckMs < 450)
+            return;
+        lastPartnerCheckMs = nowMs;
+
+        // Re-verify PERSCHAR position once at 2.5s in case post-load schedule relocated an unstreamed partner.
+        if (!partnerPersReverified && elapsed >= 2500 && pt.hasPersPos) {
+            partnerPersReverified = true;
+            Val pc = queryPerschar(pt.charHash);
+            if (pc.valid()) {
+                Val pPedCheck = resolvePartnerPed(pt.charHash);
+                if (!exists(pPedCheck) || pPedCheck == ped)
+                    setPerscharPos(pc, pt.persX, pt.persY, pt.persZ);
+            }
+        }
+
+        Val pPed = resolvePartnerPed(pt.charHash);
+        if (!exists(pPed) || pPed == ped)
+            return;
+
+        if (pt.inVehicle) {
+            if (partnerSeated)
+                return;
+            Val targetVeh{};
+            if (pt.sameVehicle) {
+                if (saved.hasVehicle && vehicleStep != 3)
+                    return;
+                targetVeh = car(ped);
+                if (!exists(targetVeh))
+                    targetVeh = findSavedVehicle(saved);
+            } else if (pt.hasVehicle && pt.vehicle.valid()) {
+                float dist = 1e9f;
+                targetVeh = findVehicleBySaved(pt.vehicle, &dist);
+                if (!exists(targetVeh)) {
+                    // Fallback spawn only if partner's vehicle had no persistent vehId and never respawned.
+                    if (elapsed >= 6500 && !pt.vehicle.vehId) {
+                        if (partnerVehStep == 0) {
+                            call(0x4461060, {pt.vehicle.model});
+                            partnerVehStep = 1;
+                        } else if (partnerVehStep == 1 && call(0x44695e0, {pt.vehicle.model}).lo() &&
+                                   submitVehicleSpawnFor(pt.vehicle.model, pt.vehicle.vx, pt.vehicle.vy, pt.vehicle.vz,
+                                                         pt.vehicle.vheading)) {
+                            partnerVehStep = 2;
+                        }
+                    }
+                    return;
+                }
+                if (partnerVehStep == 1 || partnerVehStep == 2) {
+                    call(0x4460770, {pt.vehicle.model});
+                    partnerVehStep = 3;
+                }
+                applySavedVehicleProps(targetVeh, pt.vehicle, dist > 1.0f);
+            }
+            if (!exists(targetVeh))
+                return;
+            if (car(pPed) == targetVeh) {
+                partnerSeated = true;
+                return;
+            }
+            int seat = pt.seat;
+            if (seat < -1 || seat > 15)
+                seat = pt.sameVehicle ? 0 : -1;
+            if (pt.sameVehicle && seat == -1 && call(0x4a85110, {targetVeh.a, targetVeh.b, U(-1LL)}) == ped)
+                seat = 0;
+            if (call(0x4a8a720, {targetVeh.a, targetVeh.b, U(int64_t(seat))}).lo() ||
+                call(0x4a85110, {targetVeh.a, targetVeh.b, U(int64_t(seat))}) == pPed) {
+                call(0x4bfa240, {pPed.a, pPed.b, targetVeh.a, targetVeh.b, U(int64_t(seat))});
+                partnerSeated = true;
+            } else {
+                for (int sIdx = 0; sIdx < 6; ++sIdx) {
+                    if (call(0x4a8a720, {targetVeh.a, targetVeh.b, U(int64_t(sIdx))}).lo()) {
+                        call(0x4bfa240, {pPed.a, pPed.b, targetVeh.a, targetVeh.b, U(int64_t(sIdx))});
+                        partnerSeated = true;
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Partner on foot: only move when saved location is within 400m of player (streamed ground collision).
+        if (pt.pedSpawned && partnerPosSnaps < 4) {
+            auto playerPos = call(0x3c09d00, {ped.a, ped.b, 1});
+            float pl[3]{};
+            memcpy(pl, &playerPos, 12);
+            float pdx = pt.x - pl[0], pdy = pt.y - pl[1];
+            if (pdx * pdx + pdy * pdy > 400.0f * 400.0f)
+                return;
+            auto cur = call(0x3c09d00, {pPed.a, pPed.b, 1});
+            float pc[3]{};
+            memcpy(pc, &cur, 12);
+            float dx = pc[0] - pt.x, dy = pc[1] - pt.y, dz = pc[2] - pt.z;
+            if (dx * dx + dy * dy > 1.0f || fabsf(dz) > 0.6f) {
+                Val pos = vxyz(pt.x, pt.y, pt.z);
+                call(0x3c135b0, {pPed.a, pPed.b, pos.a, pos.b, bit_cast<unsigned>(pt.yaw), 0, 0, 0});
+                call(0x3c13b80, {pPed.a, pPed.b, bit_cast<unsigned>(pt.yaw)});
+                Val pcIdx = queryPerschar(pt.charHash);
+                if (pcIdx.valid())
+                    setPerscharPos(pcIdx, pt.x, pt.y, pt.z);
+                ++partnerPosSnaps;
+            }
+        }
+    }
+
+    void updateExtraVehicles(Val ped, U elapsed, U nowMs) {
+        if (!ext.vehicleCount || elapsed < 800 || nowMs - lastExtraVehCheckMs < 450)
+            return;
+        lastExtraVehCheckMs = nowMs;
+
+        auto playerPos = call(0x3c09d00, {ped.a, ped.b, 1});
+        float pl[3]{};
+        memcpy(pl, &playerPos, 12);
+        Val activeVeh = car(ped);
+        Val pPed = ext.partner.valid ? resolvePartnerPed(ext.partner.charHash) : Val{};
+
+        const unsigned n = min<unsigned>(ext.vehicleCount, kMaxSavedVehicles);
+        for (unsigned k = 0; k < n; ++k) {
+            const auto &sv = ext.vehicles[k];
+            if (!sv.valid() || extraVehSnaps[k] >= 4)
+                continue;
+            // Primary player vehicle is owned by updateVehicle while active.
+            if (saved.vehId && sv.vehId == saved.vehId && (saved.hasVehicle || vehicleStep != 3))
+                continue;
+            float pdx = sv.vx - pl[0], pdy = sv.vy - pl[1];
+            if (pdx * pdx + pdy * pdy > 400.0f * 400.0f)
+                continue;
+            float dist = 1e9f;
+            Val v = findVehicleBySaved(sv, &dist);
+            if (!exists(v))
+                continue;
+            if (exists(activeVeh) && v == activeVeh)
+                continue;
+            // Never yank a vehicle currently driven by an unrelated NPC.
+            Val driver = call(0x4a85110, {v.a, v.b, U(-1LL)});
+            if (exists(driver) && driver != ped && driver != pPed)
+                continue;
+            float curH = call(0x3c09ed0, {v.a, v.b}).real();
+            auto vcur = call(0x3c09d00, {v.a, v.b, 1});
+            float vc[3]{};
+            memcpy(vc, &vcur, 12);
+            const bool needMove = (dist > 1.0f || fabsf(vc[2] - sv.vz) > 0.5f || headingDeltaDeg(curH, sv.vheading) > 15.0f);
+            if (needMove || !extraVehSettled[k]) {
+                applySavedVehicleProps(v, sv, needMove);
+                extraVehSettled[k] = true;
+                if (needMove)
+                    ++extraVehSnaps[k];
+            }
+        }
+    }
+
     void update(Val ped) {
         if (!since)
             return;
@@ -350,8 +581,12 @@ struct Extras {
             }
         }
         updateVehicle(ped, elapsed);
+        updateExtraVehicles(ped, elapsed, t);
+        updatePartner(ped, elapsed, t);
         updateOutfit(ped, t);
-        if (!saved.hasVehicle && !outfitPhase && !rearmWeapon && (!posGuardUntil || t >= posGuardUntil))
+        const bool wantExtra = (ext.vehicleCount > 0 || ext.partner.valid);
+        if (!saved.hasVehicle && !outfitPhase && !rearmWeapon && (!posGuardUntil || t >= posGuardUntil) &&
+            (!wantExtra || elapsed >= 20000))
             close();
     }
 } extras;

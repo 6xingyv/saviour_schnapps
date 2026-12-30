@@ -35,6 +35,67 @@ inline Val player() { return call(0x4504480); }
 inline U model(Val p) { return call(0x3c0a460, {p.a, p.b}).a; }
 inline unsigned characterHash() { return call(0x4500a90).lo(); }
 
+constexpr unsigned joaatCstr(const char *s) {
+    unsigned h = 0;
+    for (; *s; ++s) {
+        unsigned char c = static_cast<unsigned char>(*s);
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<unsigned char>(c + 32);
+        h += c;
+        h += h << 10;
+        h ^= h >> 6;
+    }
+    h += h << 3;
+    h ^= h >> 11;
+    return h + (h << 15);
+}
+
+constexpr unsigned kSlotDuffleBack = joaatCstr("human_duffle_back");
+constexpr unsigned kSlotLeftHand = joaatCstr("human_left_hand");
+
+// Dual-protagonist (Partner / PERSCHAR) & carriable bag helpers (1.0.2.1 RVAs verified in game_scarlett_master.exe).
+inline Val partnerPed() { return call(0x4500980); }
+inline unsigned partnerCharHash() { return call(0x45009e0).lo(); }
+inline bool switchPartnerActive() { return call(0x4503d50).lo() != 0; }
+inline Val queryPerschar(unsigned hash) { return hash ? call(0x4bd3b00, {hash}) : Val{}; }
+inline Val perscharPed(Val pc) { return pc.valid() ? call(0x4bce040, {pc.a, pc.b}) : Val{}; }
+inline Val perscharPos(Val pc) { return pc.valid() ? call(0x4bce0b0, {pc.a, pc.b}) : Val{}; }
+inline Val attachedAtSlot(Val ent, unsigned slotHash) {
+    return (exists(ent) && slotHash) ? call(0x3c098b0, {ent.a, ent.b, slotHash}) : Val{};
+}
+inline unsigned objectItemHash(Val obj) { return exists(obj) ? call(0x44bf1c0, {obj.a, obj.b}).lo() : 0u; }
+inline Val carrierAsPed(Val ent) { return exists(ent) ? call(0x4bca850, {ent.a, ent.b}) : Val{}; }
+
+inline Val resolvePartnerPed(unsigned charHash = 0) {
+    Val pp = partnerPed();
+    if (exists(pp))
+        return pp;
+    if (!charHash)
+        charHash = partnerCharHash();
+    Val pc = queryPerschar(charHash);
+    if (pc.valid()) {
+        Val pp2 = perscharPed(pc);
+        if (exists(pp2))
+            return pp2;
+    }
+    return {};
+}
+
+inline int findPedSeat(Val ped, Val v) {
+    if (!exists(ped) || !exists(v))
+        return -1;
+    if (call(0x4a85110, {v.a, v.b, U(-1LL)}) == ped)
+        return -1;
+    int maxSeats = int(call(0x4a86cf0, {model(v)}).lo());
+    if (maxSeats < 2 || maxSeats > 16)
+        maxSeats = 8;
+    for (int seatIdx = 0; seatIdx < maxSeats - 1; ++seatIdx) {
+        if (call(0x4a85110, {v.a, v.b, U(seatIdx)}) == ped)
+            return seatIdx;
+    }
+    return 0;
+}
+
 inline Val car(Val p) {
     if (!call(0x4bf5e90, {p.a, p.b, 0, 0, 0}).lo())
         return {};
@@ -92,6 +153,62 @@ inline Val vxyz(float x, float y, float z) {
     float v[3]{x, y, z};
     memcpy(&dst, v, 12);
     return dst;
+}
+
+inline void setPerscharPos(Val pc, float x, float y, float z) {
+    if (!pc.valid() || !isfinite(x) || !isfinite(y) || !isfinite(z) || abs(x) >= 50000.0f || abs(y) >= 50000.0f ||
+        (abs(x) + abs(y) <= 1.0f))
+        return;
+    Val pos = vxyz(x, y, z);
+    call(0x4bdaf40, {pc.a, pc.b, pos.a, pos.b});
+}
+
+inline SavedVehicle captureVehicleState(Val v) {
+    SavedVehicle sv{};
+    if (!exists(v))
+        return sv;
+    sv.model = model(v);
+    if (!sv.model)
+        return sv;
+    sv.vehId = vehicleDecorId(v);
+    auto vpos = call(0x3c09d00, {v.a, v.b, 1});
+    memcpy(&sv.vx, &vpos, 12);
+    sv.vheading = call(0x3c09ed0, {v.a, v.b}).real();
+    auto rot = call(0x3c0a7b0, {v.a, v.b, 2});
+    memcpy(&sv.rx, &rot, 12);
+    auto vel = call(0x3c0a880, {v.a, v.b, U(-1LL)});
+    memcpy(sv.velocity, &vel, 12);
+    sv.engine = call(0x4a865d0, {v.a, v.b}).real();
+    sv.body = call(0x4a86150, {v.a, v.b}).real();
+    sv.tank = call(0x4a87020, {v.a, v.b}).real();
+    float cap = 0.0f, lvl = 0.0f;
+    call(0x4a86fc0, {v.a, v.b, U(&cap), U(&lvl)});
+    sv.petrol = cap > 0.0f ? (lvl / cap) : -1.0f;
+    sv.dirt = call(0x4a863a0, {v.a, v.b}).real();
+    for (unsigned t = 0; t < 8; ++t)
+        if (call(0x4a8aaf0, {v.a, v.b, t, 0}).lo())
+            sv.vehTyres |= 1u << t;
+    sv.engineOn = call(0x4a839c0, {v.a, v.b}).lo() ? 1u : 0u;
+    sv.water = call(0x3c0e0a0, {v.a, v.b}).lo() ? 1u : 0u;
+    sv.airborne = (!sv.water && !standsOnGround(sv.model) && call(0x3c0ded0, {v.a, v.b}).lo()) ? 1u : 0u;
+    return sv;
+}
+
+inline void capturePedBag(Val ped, unsigned &outSlot, U &outModel, unsigned &outItemHash) {
+    outSlot = 0;
+    outModel = 0;
+    outItemHash = 0;
+    if (!exists(ped))
+        return;
+    for (unsigned slot : {kSlotDuffleBack, kSlotLeftHand}) {
+        Val bag = attachedAtSlot(ped, slot);
+        if (exists(bag)) {
+            outSlot = slot;
+            outModel = model(bag);
+            outItemHash = objectItemHash(bag);
+            return;
+        }
+    }
 }
 
 inline void ensureWeapon(Val p, unsigned weaponHash);
@@ -195,6 +312,156 @@ inline Pose capture(Val p) {
         s.weapon = unsigned(weapon[0]);
     clothes(p, s);
     return s;
+}
+
+inline ExtPose captureExt(Val p, const Pose &basePose) {
+    ExtPose ext{};
+    if (!exists(p) || !basePose.valid())
+        return ext;
+
+    capturePedBag(p, ext.playerBagSlot, ext.playerBagModel, ext.playerBagItemHash);
+
+    Val playerVeh = car(p);
+    if (!exists(playerVeh))
+        playerVeh = call(0x4bcb520, {p.a, p.b});
+
+    // Capture other playable character (Partner: Jason / Lucia) via PERSCHAR + live partner ped.
+    const unsigned pHash = partnerCharHash();
+    if (pHash) {
+        auto &pt = ext.partner;
+        pt.charHash = pHash;
+        pt.switchActive = switchPartnerActive() ? 1u : 0u;
+
+        Val pc = queryPerschar(pHash);
+        if (pc.valid()) {
+            auto pp = perscharPos(pc);
+            float pcPos[3]{};
+            memcpy(pcPos, &pp, 12);
+            if (isfinite(pcPos[0]) && isfinite(pcPos[1]) && isfinite(pcPos[2]) &&
+                (abs(pcPos[0]) + abs(pcPos[1]) > 1.0f) && abs(pcPos[0]) < 50000.0f && abs(pcPos[1]) < 50000.0f) {
+                pt.persX = pcPos[0];
+                pt.persY = pcPos[1];
+                pt.persZ = pcPos[2];
+                pt.hasPersPos = 1;
+                pt.x = pcPos[0];
+                pt.y = pcPos[1];
+                pt.z = pcPos[2];
+                pt.valid = 1;
+            }
+        }
+
+        Val ppPed = resolvePartnerPed(pHash);
+        if (exists(ppPed) && ppPed != p) {
+            auto livePos = call(0x3c09d00, {ppPed.a, ppPed.b, 1});
+            float lc[3]{};
+            memcpy(lc, &livePos, 12);
+            if (isfinite(lc[0]) && isfinite(lc[1]) && isfinite(lc[2]) && (abs(lc[0]) + abs(lc[1]) > 1.0f) &&
+                abs(lc[0]) < 50000.0f && abs(lc[1]) < 50000.0f) {
+                pt.pedSpawned = 1;
+                pt.pedModel = model(ppPed);
+                pt.x = lc[0];
+                pt.y = lc[1];
+                pt.z = lc[2];
+                pt.yaw = call(0x3c09ed0, {ppPed.a, ppPed.b}).real();
+                if (!pt.hasPersPos) {
+                    pt.persX = lc[0];
+                    pt.persY = lc[1];
+                    pt.persZ = lc[2];
+                    pt.hasPersPos = 1;
+                }
+                pt.valid = 1;
+                capturePedBag(ppPed, pt.bagSlot, pt.bagModel, pt.bagItemHash);
+
+                Val pIn = car(ppPed);
+                Val pVeh = exists(pIn) ? pIn : call(0x4bcb520, {ppPed.a, ppPed.b});
+                if (exists(pIn)) {
+                    pt.inVehicle = 1;
+                    pt.seat = findPedSeat(ppPed, pIn);
+                    if (exists(playerVeh) && pIn == playerVeh) {
+                        pt.sameVehicle = 1;
+                    } else {
+                        SavedVehicle sv = captureVehicleState(pIn);
+                        if (sv.valid()) {
+                            pt.hasVehicle = 1;
+                            pt.vehicle = sv;
+                        }
+                    }
+                } else if (exists(pVeh) && (!exists(playerVeh) || pVeh != playerVeh)) {
+                    SavedVehicle sv = captureVehicleState(pVeh);
+                    if (sv.valid()) {
+                        float dx = sv.vx - pt.x, dy = sv.vy - pt.y;
+                        if (sv.vehId || dx * dx + dy * dy < 120.0f * 120.0f) {
+                            pt.hasVehicle = 1;
+                            pt.vehicle = sv;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect all tracked vehicles (personal vehicles for both protagonists + AmbientVehicleSaveData vehicles
+    // tagged with kVehicleIdDecor 0x45EEBD7D) within 400m of player and around partner.
+    vector<pair<float, SavedVehicle>> found;
+    auto addVeh = [&](const SavedVehicle &sv, float dist2) {
+        if (!sv.valid())
+            return;
+        for (const auto &it : found) {
+            if (sv.vehId && it.second.vehId == sv.vehId)
+                return;
+            if (!sv.vehId && !it.second.vehId && it.second.model == sv.model) {
+                float dx = it.second.vx - sv.vx, dy = it.second.vy - sv.vy;
+                if (dx * dx + dy * dy < 4.0f)
+                    return;
+            }
+        }
+        found.emplace_back(dist2, sv);
+    };
+
+    // Always prioritize partner's distinct vehicle first.
+    if (ext.partner.valid && ext.partner.hasVehicle && ext.partner.vehicle.valid()) {
+        float dx = ext.partner.vehicle.vx - basePose.x;
+        float dy = ext.partner.vehicle.vy - basePose.y;
+        addVeh(ext.partner.vehicle, dx * dx + dy * dy * 0.25f);
+    }
+
+    auto scanArea = [&](float cx, float cy, float cz, float radius) {
+        U set = call(0x3e83890, {1}).a;
+        if (!set)
+            return;
+        Val at = vxyz(cx, cy, cz);
+        int n = int(call(0x3c096b0, {at.a, at.b, bit_cast<unsigned>(radius), set, 2}).lo());
+        int sz = n > 0 ? int(call(0x3e85fe0, {set}).lo()) : 0;
+        for (int k = 0; k < sz && k < 512; ++k) {
+            U item = call(0x3e85c20, {U(k), set}).a;
+            Val h = call(0x3e88100, {item});
+            if (!exists(h))
+                continue;
+            unsigned vid = vehicleDecorId(h);
+            if (!vid)
+                continue;
+            SavedVehicle sv = captureVehicleState(h);
+            if (!sv.valid())
+                continue;
+            float dx = sv.vx - basePose.x, dy = sv.vy - basePose.y;
+            addVeh(sv, dx * dx + dy * dy);
+        }
+        call(0x3e83b00, {set});
+    };
+
+    scanArea(basePose.x, basePose.y, basePose.z, 400.0f);
+    if (ext.partner.valid) {
+        float pdx = ext.partner.x - basePose.x, pdy = ext.partner.y - basePose.y;
+        if (pdx * pdx + pdy * pdy > 150.0f * 150.0f)
+            scanArea(ext.partner.x, ext.partner.y, ext.partner.z, 180.0f);
+    }
+
+    sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    ext.vehicleCount = unsigned(min<size_t>(found.size(), kMaxSavedVehicles));
+    for (unsigned i = 0; i < ext.vehicleCount; ++i)
+        ext.vehicles[i] = found[i].second;
+
+    return ext;
 }
 
 inline void ensureWeapon(Val p, unsigned weaponHash) {

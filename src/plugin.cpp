@@ -78,6 +78,7 @@ struct Write {
     void *expected = nullptr;
     void *job = nullptr;
     bool workerDone = false;
+    ExtPose ext{};
     string name() const { return kind == Native ? "SARC0015" : nameOf(id, bank); }
 };
 
@@ -106,7 +107,9 @@ struct Read {
     bool pedKnown = false;
     bool vanillaOnly = false;
     bool findLogged = false;
+    bool findPartnerLogged = false;
     U pedLo = 0, pedHi = 0;
+    ExtPose ext{};
 };
 Read loading;
 
@@ -242,6 +245,7 @@ int onOpen(void *p, const char *n, void **out) {
             physical = activeIoLegacyJ83 ? legacyNameOf(i, activeIoBank) : nameOf(i, activeIoBank);
             auto e = db->book.slots[i];
             if (readContainer && loading.id == i && loading.serial == e.seq && now() - loading.selected < 90000) {
+                loading.ext = db->extOf(i, e.seq);
                 serial = e.seq;
                 armedId = i;
             }
@@ -261,6 +265,7 @@ int onOpen(void *p, const char *n, void **out) {
                         const auto &e = db->book.slots[best];
                         loading = {best, e.pose, now()};
                         loading.serial = e.seq;
+                        loading.ext = db->extOf(best, e.seq);
                         serial = e.seq;
                         armedId = best;
                         armedFromSarc15 = true;
@@ -275,8 +280,9 @@ int onOpen(void *p, const char *n, void **out) {
         lock_guard l(guard);
         if (loading.serial == serial && !loading.opened) {
             loading.operation = reinterpret_cast<void *>(U(out) - 0xc0);
-            log(format("load-open id={} serial={} physical={} sarc15={} pos=({:.2f},{:.2f},{:.2f})",
-                       armedId, serial, physical, armedFromSarc15, loading.pose.x, loading.pose.y, loading.pose.z));
+            log(format("load-open id={} serial={} physical={} sarc15={} pos=({:.2f},{:.2f},{:.2f}) bag={:x} partner={} vehs={}",
+                       armedId, serial, physical, armedFromSarc15, loading.pose.x, loading.pose.y, loading.pose.z,
+                       loading.ext.playerBagSlot, loading.ext.partner.valid, loading.ext.vehicleCount));
         }
     }
     return result;
@@ -520,7 +526,7 @@ void onHighlight(void *menu, unsigned row) {
 }
 
 void start(Kind kind, int i, Pose pose, U eventKey = 0, unsigned missionNode = 0, unsigned trigger = TriggerManual,
-           string_view label = {}) {
+           string_view label = {}, ExtPose ext = {}) {
     if (i < 0 || i > 82 || db->book.slots[i].locked || writing)
         throw runtime_error("locked or busy");
     Write w{kind, i, db->book.slots[i].bank ^ 1, 0, now(), pose};
@@ -530,6 +536,7 @@ void start(Kind kind, int i, Pose pose, U eventKey = 0, unsigned missionNode = 0
     w.missionNode = missionNode;
     w.trigger = trigger;
     w.label = string(label);
+    w.ext = ext;
     writing = std::move(w);
     log(format("begin kind={} id={} container={} previous={} trigger={}", int(kind), i, writing->name(),
                writing->before, trigger));
@@ -973,6 +980,7 @@ void onSelect(void *menu, void *event) {
                     }
                     loading = {i, db->book.slots[i].pose, now()};
                     loading.serial = db->book.slots[i].seq;
+                    loading.ext = db->extOf(i, db->book.slots[i].seq);
                     activeIoSlot = i;
                     activeIoBank = db->book.slots[i].bank;
                     activeIoLegacyJ83 = db->book.slots[i].legacyJ83 != 0;
@@ -1047,7 +1055,9 @@ void onAuto(Ctx *c) {
         try {
             int i = db->book.next(62, 20);
             if (i >= 0) {
-                start(Native, i, precise ? capture(p) : Pose{}, 0, 0, TriggerAutoNative, "");
+                Pose snap = precise ? capture(p) : Pose{};
+                ExtPose snapExt = (precise && snap.valid()) ? captureExt(p, snap) : ExtPose{};
+                start(Native, i, snap, 0, 0, TriggerAutoNative, "", snapExt);
                 token = writing->token;
                 thumbs::requestCaptureForWrite(token, true);
             }
@@ -1099,6 +1109,7 @@ void onSpawn(Ctx *c) {
         loading.pedKnown = false;
         loading.vanillaOnly = false;
         loading.findLogged = false;
+        loading.findPartnerLogged = false;
         auto pos = xyz(loading.pose);
         memcpy(c->result, &pos, 12);
         log(format("bound respawn id={} saved=({:.2f},{:.2f},{:.2f}) engine=({:.2f},{:.2f},{:.2f}) air={} water={} live={}",
@@ -1123,24 +1134,48 @@ void onSpawn(Ctx *c) {
 
 void onFind(Ctx *c) {
     if (normal(c, 10) && c->result) {
-        lock_guard l(guard);
-        if (loading.spawn && now() - loading.spawn < 30000) {
+        bool active = false;
+        bool hasPartner = false;
+        unsigned partnerHash = 0;
+        {
+            lock_guard l(guard);
+            if (loading.spawn && now() - loading.spawn < 30000) {
+                active = true;
+                hasPartner = loading.ext.partner.valid != 0;
+                partnerHash = loading.ext.partner.charHash;
+            }
+        }
+        if (active) {
             float pos[3]{};
             memcpy(pos, c->args + 3, 12);
             if (isfinite(pos[0]) && isfinite(pos[1])) {
-                if (!loading.pedKnown) {
-                    loading.pedLo = c->args[1];
-                    loading.pedHi = c->args[2];
-                    loading.pedKnown = true;
-                    if (!loading.findLogged) {
-                        loading.findLogged = true;
-                        log(format("onFind blocked relocation vanilla={} near=({:.1f},{:.1f},{:.1f})",
-                                   loading.vanillaOnly, pos[0], pos[1], pos[2]));
+                Val qPed{c->args[1], c->args[2]};
+                Val pl = player();
+                Val pt = hasPartner ? resolvePartnerPed(partnerHash) : Val{};
+                bool isPlayer = exists(pl) && qPed == pl;
+                bool isPartner = hasPartner && exists(pt) && qPed == pt;
+                if (!isPlayer && !exists(pl)) {
+                    lock_guard l(guard);
+                    if (!loading.pedKnown) {
+                        loading.pedLo = qPed.a;
+                        loading.pedHi = qPed.b;
+                        loading.pedKnown = true;
+                        isPlayer = true;
+                    } else if (qPed.a == loading.pedLo && qPed.b == loading.pedHi) {
+                        isPlayer = true;
                     }
-                    *c->result = 0;
-                    return;
                 }
-                if (c->args[1] == loading.pedLo && c->args[2] == loading.pedHi) {
+                if (isPlayer || isPartner) {
+                    lock_guard l(guard);
+                    if (isPlayer && !loading.findLogged) {
+                        loading.findLogged = true;
+                        log(format("onFind blocked player relocation vanilla={} near=({:.1f},{:.1f},{:.1f})",
+                                   loading.vanillaOnly, pos[0], pos[1], pos[2]));
+                    } else if (isPartner && !loading.findPartnerLogged) {
+                        loading.findPartnerLogged = true;
+                        log(format("onFind blocked partner relocation near=({:.1f},{:.1f},{:.1f})",
+                                   pos[0], pos[1], pos[2]));
+                    }
                     *c->result = 0;
                     return;
                 }
@@ -1198,7 +1233,9 @@ void tryDispatchQueuedSave(bool urgent) {
         }
         return;
     }
-    start(event.kind, i, precise ? capture(p) : Pose{}, event.key, event.missionNode, event.trigger, event.label);
+    Pose snap = precise ? capture(p) : Pose{};
+    ExtPose snapExt = (precise && snap.valid()) ? captureExt(p, snap) : ExtPose{};
+    start(event.kind, i, snap, event.key, event.missionNode, event.trigger, event.label, snapExt);
     const U token = writing->token;
     thumbs::requestCaptureForWrite(token, true);
     RequestScope scope(token);
@@ -1287,13 +1324,18 @@ void tick() {
             bool held = extras.held;
             float err[3]{};
             int restoredId = loading.id;
+            ExtPose loadedExt = loading.ext;
             applyPedState(loading.pose, p, clockSet, held, err);
-            extras.begin(loading.pose);
+            extras.begin(loading.pose, loadedExt);
             if (held)
                 extras.holdForSpecialPhase(p);
             loading = {};
-            log(format("exact restore applied id={} err=({:.2f},{:.2f},{:.2f}) held={}", restoredId, err[0], err[1],
-                       err[2], held));
+            Val curBag = attachedAtSlot(p, kSlotDuffleBack);
+            if (!exists(curBag))
+                curBag = attachedAtSlot(p, kSlotLeftHand);
+            log(format("exact restore applied id={} err=({:.2f},{:.2f},{:.2f}) held={} bag={:x}->attached={} partner={} vehs={}",
+                       restoredId, err[0], err[1], err[2], held, loadedExt.playerBagSlot, exists(curBag) ? 1 : 0,
+                       loadedExt.partner.valid, loadedExt.vehicleCount));
         }
         return;
     }
@@ -1360,6 +1402,7 @@ void monitor() {
             auto b = db->book;
             b.slots[deleting] = {};
             db->replace(b);
+            db->clearExt(deleting);
             thumbs::onSlotDeleted(deleting);
             noticeLocalized(format("救世干酒 · 已删除 #{:02}", deleting + 1),
                             format("Saviour Schnapps - Deleted #{:02}", deleting + 1));
@@ -1430,7 +1473,7 @@ void monitor() {
                 if (!nativeTitle.empty())
                     commitLabel = std::move(nativeTitle);
             }
-            db->commit(w.id, w.bank, ver, w.pose, img.hash(), w.event, w.missionNode, w.trigger, commitLabel);
+            db->commit(w.id, w.bank, ver, w.pose, img.hash(), w.event, w.missionNode, w.trigger, commitLabel, &w.ext);
         } catch (...) {
             writing.reset();
             activeIoConfirmPending = false;
