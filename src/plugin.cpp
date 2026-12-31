@@ -114,6 +114,9 @@ struct Read {
 };
 Read loading;
 U vanillaLoadReadAt = 0;
+ExtPose cachedExt{};
+U cachedExtAt = 0;
+unsigned cachedExtChar = 0;
 
 // Direct lock-free read of IS_LOADING_SCREEN_ACTIVE backing dword (verified at 0x4f862d0 -> [base + 0x7453ed0]).
 bool loadingScreenNow() { return base && get<unsigned>(base, 0x7453ed0) != 0; }
@@ -1190,6 +1193,9 @@ void onSpawn(Ctx *c) {
         return;
     lock_guard l(guard);
     extras.close();
+    cachedExt = {};
+    cachedExtAt = 0;
+    cachedExtChar = 0;
     activeMissionScripts.clear();
     queue.clear();
     story.resetForLoad();
@@ -1473,7 +1479,25 @@ void tick() {
         commitSleepWakeAuto("free-control-fallback");
     }
     extras.update(p);
+    const bool refreshExt = precise && !pauseMenuVisible() && !fadedOut() && hasActiveScriptHandler() &&
+                            (!cachedExtAt || t - cachedExtAt >= 500);
     l.unlock();
+    if (refreshExt) {
+        Pose probe{};
+        probe.model = model(p);
+        probe.character = characterHash();
+        probe.hp = int(call(0x3c09f50, {p.a, p.b}).lo());
+        auto pedPos = call(0x3c09d00, {p.a, p.b, 1});
+        memcpy(&probe.x, &pedPos, 12);
+        probe.yaw = call(0x3c09ed0, {p.a, p.b}).real();
+        if (probe.valid()) {
+            ExtPose snapExt = captureExt(p, probe);
+            lock_guard cl(guard);
+            cachedExt = snapExt;
+            cachedExtAt = t;
+            cachedExtChar = probe.character;
+        }
+    }
     replay::tickScriptThread(p);
     bool urgentStory = events && story.observeFast();
     tryDispatchQueuedSave(urgentStory);

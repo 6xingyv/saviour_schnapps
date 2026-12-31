@@ -7,6 +7,7 @@ constexpr Signature signatures[]={
  {0x670f20,0xf308cba7dc1e35c1ULL},
  {0x85e840,0xea7cfcd5ffc3ea2eULL},
  {0x9df920,0xb3a07eefb727dda6ULL},
+ {0xa54d90,0x5b0f25b6d424f1c5ULL},
  {0xb85cf0,0x47a6540f5f71e270ULL},
  {0xc1b970,0xafd20d741dfe4f65ULL},
  {0x1390610,0x32bf1dd303db12cfULL},
