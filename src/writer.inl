@@ -127,6 +127,10 @@ void onSaveSerialize() {
     if (ready && precise) {
         bool needCapture = false;
         bool captureThumb = false;
+        bool hasFallback = false;
+        bool fallbackFromCache = false;
+        unsigned fallbackChar = 0;
+        ExtPose fallbackExt{};
         U token = 0;
         {
             lock_guard l(guard);
@@ -135,6 +139,15 @@ void onSaveSerialize() {
                 needCapture = true;
                 captureThumb = (writing->kind != Manual);
                 token = writing->token;
+                if (writing->ext.partner.valid || writing->ext.vehicleCount) {
+                    fallbackExt = writing->ext;
+                    hasFallback = true;
+                } else if (cachedExtAt) {
+                    fallbackExt = cachedExt;
+                    fallbackChar = cachedExtChar;
+                    hasFallback = true;
+                    fallbackFromCache = true;
+                }
             }
         }
         if (needCapture) {
@@ -143,7 +156,9 @@ void onSaveSerialize() {
             Val p = player();
             Pose live = capture(p);
             if (live.valid()) {
-                ExtPose liveExt = captureExt(p, live);
+                const bool useFallback =
+                    hasFallback && (!fallbackFromCache || !fallbackChar || fallbackChar == live.character);
+                ExtPose liveExt = captureExt(p, live, useFallback ? &fallbackExt : nullptr);
                 lock_guard l(guard);
                 if (writing && writing->token == token && !writing->opened) {
                     writing->pose = live;

@@ -3,6 +3,12 @@
 
 namespace ss {
 inline unsigned char *base;
+template <class T> T entry(unsigned rva) { return reinterpret_cast<T>(base + rva); }
+
+// Returns true only when executing inside an active scrThread with a non-null CGameScriptHandler.
+// CREATE_ITEMSET (0x3e83890) / DESTROY_ITEMSET (0x3e83b00) dereference [0xa54d90()] and crash if called on
+// the main thread outside a script (e.g. during onSaveSerialize).
+inline bool hasActiveScriptHandler() { return base && entry<void *(*)()>(0x00a54d90)() != nullptr; }
 
 struct Ctx {
     U *args, *result;
@@ -57,7 +63,9 @@ constexpr unsigned kSlotLeftHand = joaatCstr("human_left_hand");
 inline Val partnerPed() { return call(0x4500980); }
 inline unsigned partnerCharHash() { return call(0x45009e0).lo(); }
 inline bool switchPartnerActive() { return call(0x4503d50).lo() != 0; }
-inline Val queryPerschar(unsigned hash) { return hash ? call(0x4bd3b00, {hash}) : Val{}; }
+inline Val queryPerschar(unsigned hash) {
+    return (hash && hasActiveScriptHandler()) ? call(0x4bd3b00, {hash}) : Val{};
+}
 inline Val perscharPed(Val pc) { return pc.valid() ? call(0x4bce040, {pc.a, pc.b}) : Val{}; }
 inline Val perscharPos(Val pc) { return pc.valid() ? call(0x4bce0b0, {pc.a, pc.b}) : Val{}; }
 inline Val attachedAtSlot(Val ent, unsigned slotHash) {
@@ -314,11 +322,12 @@ inline Pose capture(Val p) {
     return s;
 }
 
-inline ExtPose captureExt(Val p, const Pose &basePose) {
+inline ExtPose captureExt(Val p, const Pose &basePose, const ExtPose *scriptFallback = nullptr) {
     ExtPose ext{};
     if (!exists(p) || !basePose.valid())
         return ext;
 
+    const bool canUseScriptRes = hasActiveScriptHandler();
     capturePedBag(p, ext.playerBagSlot, ext.playerBagModel, ext.playerBagItemHash);
 
     Val playerVeh = car(p);
@@ -332,25 +341,37 @@ inline ExtPose captureExt(Val p, const Pose &basePose) {
         pt.charHash = pHash;
         pt.switchActive = switchPartnerActive() ? 1u : 0u;
 
-        Val pc = queryPerschar(pHash);
-        if (pc.valid()) {
-            auto pp = perscharPos(pc);
-            float pcPos[3]{};
-            memcpy(pcPos, &pp, 12);
-            if (isfinite(pcPos[0]) && isfinite(pcPos[1]) && isfinite(pcPos[2]) &&
-                (abs(pcPos[0]) + abs(pcPos[1]) > 1.0f) && abs(pcPos[0]) < 50000.0f && abs(pcPos[1]) < 50000.0f) {
-                pt.persX = pcPos[0];
-                pt.persY = pcPos[1];
-                pt.persZ = pcPos[2];
-                pt.hasPersPos = 1;
-                pt.x = pcPos[0];
-                pt.y = pcPos[1];
-                pt.z = pcPos[2];
-                pt.valid = 1;
+        if (canUseScriptRes) {
+            Val pc = queryPerschar(pHash);
+            if (pc.valid()) {
+                auto pp = perscharPos(pc);
+                float pcPos[3]{};
+                memcpy(pcPos, &pp, 12);
+                if (isfinite(pcPos[0]) && isfinite(pcPos[1]) && isfinite(pcPos[2]) &&
+                    (abs(pcPos[0]) + abs(pcPos[1]) > 1.0f) && abs(pcPos[0]) < 50000.0f && abs(pcPos[1]) < 50000.0f) {
+                    pt.persX = pcPos[0];
+                    pt.persY = pcPos[1];
+                    pt.persZ = pcPos[2];
+                    pt.hasPersPos = 1;
+                    pt.x = pcPos[0];
+                    pt.y = pcPos[1];
+                    pt.z = pcPos[2];
+                    pt.valid = 1;
+                }
             }
+        } else if (scriptFallback && scriptFallback->partner.valid && scriptFallback->partner.charHash == pHash &&
+                   scriptFallback->partner.hasPersPos) {
+            pt.persX = scriptFallback->partner.persX;
+            pt.persY = scriptFallback->partner.persY;
+            pt.persZ = scriptFallback->partner.persZ;
+            pt.hasPersPos = 1;
+            pt.x = pt.persX;
+            pt.y = pt.persY;
+            pt.z = pt.persZ;
+            pt.valid = 1;
         }
 
-        Val ppPed = resolvePartnerPed(pHash);
+        Val ppPed = canUseScriptRes ? resolvePartnerPed(pHash) : partnerPed();
         if (exists(ppPed) && ppPed != p) {
             auto livePos = call(0x3c09d00, {ppPed.a, ppPed.b, 1});
             float lc[3]{};
@@ -418,42 +439,61 @@ inline ExtPose captureExt(Val p, const Pose &basePose) {
         found.emplace_back(dist2, sv);
     };
 
-    // Always prioritize partner's distinct vehicle first.
+    // Always prioritize partner's distinct vehicle and player's own tracked vehicle first (main-thread safe).
     if (ext.partner.valid && ext.partner.hasVehicle && ext.partner.vehicle.valid()) {
         float dx = ext.partner.vehicle.vx - basePose.x;
         float dy = ext.partner.vehicle.vy - basePose.y;
         addVeh(ext.partner.vehicle, dx * dx + dy * dy * 0.25f);
     }
+    if (exists(playerVeh) && vehicleDecorId(playerVeh)) {
+        SavedVehicle sv = captureVehicleState(playerVeh);
+        if (sv.valid()) {
+            float dx = sv.vx - basePose.x, dy = sv.vy - basePose.y;
+            addVeh(sv, dx * dx + dy * dy);
+        }
+    }
 
-    auto scanArea = [&](float cx, float cy, float cz, float radius) {
-        U set = call(0x3e83890, {1}).a;
-        if (!set)
-            return;
-        Val at = vxyz(cx, cy, cz);
-        int n = int(call(0x3c096b0, {at.a, at.b, bit_cast<unsigned>(radius), set, 2}).lo());
-        int sz = n > 0 ? int(call(0x3e85fe0, {set}).lo()) : 0;
-        for (int k = 0; k < sz && k < 512; ++k) {
-            U item = call(0x3e85c20, {U(k), set}).a;
-            Val h = call(0x3e88100, {item});
-            if (!exists(h))
-                continue;
-            unsigned vid = vehicleDecorId(h);
-            if (!vid)
-                continue;
-            SavedVehicle sv = captureVehicleState(h);
+    if (canUseScriptRes) {
+        auto scanArea = [&](float cx, float cy, float cz, float radius) {
+            U set = call(0x3e83890, {1}).a;
+            if (!set)
+                return;
+            Val at = vxyz(cx, cy, cz);
+            int n = int(call(0x3c096b0, {at.a, at.b, bit_cast<unsigned>(radius), set, 2}).lo());
+            int sz = n > 0 ? int(call(0x3e85fe0, {set}).lo()) : 0;
+            for (int k = 0; k < sz && k < 512; ++k) {
+                U item = call(0x3e85c20, {U(k), set}).a;
+                Val h = call(0x3e88100, {item});
+                if (!exists(h))
+                    continue;
+                unsigned vid = vehicleDecorId(h);
+                if (!vid)
+                    continue;
+                SavedVehicle sv = captureVehicleState(h);
+                if (!sv.valid())
+                    continue;
+                float dx = sv.vx - basePose.x, dy = sv.vy - basePose.y;
+                addVeh(sv, dx * dx + dy * dy);
+            }
+            call(0x3e83b00, {set});
+        };
+
+        scanArea(basePose.x, basePose.y, basePose.z, 400.0f);
+        if (ext.partner.valid) {
+            float pdx = ext.partner.x - basePose.x, pdy = ext.partner.y - basePose.y;
+            if (pdx * pdx + pdy * pdy > 150.0f * 150.0f)
+                scanArea(ext.partner.x, ext.partner.y, ext.partner.z, 180.0f);
+        }
+    } else if (scriptFallback && scriptFallback->vehicleCount) {
+        // Main-thread serialization cannot call CREATE_ITEMSET (0x3e83890); merge the fresh script-thread scan.
+        const unsigned n = min<unsigned>(scriptFallback->vehicleCount, kMaxSavedVehicles);
+        for (unsigned k = 0; k < n; ++k) {
+            const auto &sv = scriptFallback->vehicles[k];
             if (!sv.valid())
                 continue;
             float dx = sv.vx - basePose.x, dy = sv.vy - basePose.y;
             addVeh(sv, dx * dx + dy * dy);
         }
-        call(0x3e83b00, {set});
-    };
-
-    scanArea(basePose.x, basePose.y, basePose.z, 400.0f);
-    if (ext.partner.valid) {
-        float pdx = ext.partner.x - basePose.x, pdy = ext.partner.y - basePose.y;
-        if (pdx * pdx + pdy * pdy > 150.0f * 150.0f)
-            scanArea(ext.partner.x, ext.partner.y, ext.partner.z, 180.0f);
     }
 
     sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first < b.first; });

@@ -1,5 +1,4 @@
 // Called from the scripting thread only. Persistent values never contain live game handles.
-template <class T> T entry(unsigned rva) { return reinterpret_cast<T>(base + rva); }
 
 inline void clothes(Val ped, Pose &out) {
     unsigned id = call(0x3e8f4a0).lo();
@@ -33,7 +32,7 @@ inline Val findVehicleBySaved(const SavedVehicle &s, float *outDist = nullptr) {
     }
     float radius = s.vehId ? 800.0f : 14.0f;
     float bestD2 = radius * radius * 4.0f;
-    U set = call(0x3e83890, {1}).a;
+    U set = hasActiveScriptHandler() ? call(0x3e83890, {1}).a : 0;
     if (set) {
         Val at = vxyz(s.vx, s.vy, s.vz);
         int n = int(call(0x3c096b0, {at.a, at.b, bit_cast<unsigned>(radius), set, 2}).lo());
